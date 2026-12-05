@@ -12,6 +12,7 @@
 // per thread, issued S - 1 chunks ahead across tile boundaries, the first ones before the grid dependency wait:
 // weights are constant).  The q8_1 columns are read through L1.
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
+#include "basalt/core/cuda_cc.hpp"   // BASALT_CUDA_CC: which compute capability this build is for
 #include "basalt/core/device.hpp"
 #include "basalt/kernels/pdl.hpp"
 
@@ -1112,8 +1113,13 @@ void launch(const void* w, const void* x, float* y, int n_in, int n_out, int nco
 }  // namespace
 #ifndef FZ_DEV_ONLY   // host side: another translation unit (the mid chain) takes only the device code
 
+// Every block kernel in this file streams its tiles with tensor copies and mbarriers, so below sm_90 they are what this
+// file already makes them - a trap.  The build's compute capability decides, because it is the same test the kernel
+// bodies make; a caller that is offered one of these layouts on an older card gets a launch failure inside its graph.
+constexpr bool kDenseTcCards = BASALT_CUDA_CC >= 90;
+
 bool dense_tc_supported(int t, int n_in) noexcept {
-    return n_in > 0 && n_in % 512 == 0 && (t == 12 || t == 13 || t == 14 || t == 23 || t == 11 || t == 42 || t == 8);
+    return kDenseTcCards && n_in > 0 && n_in % 512 == 0 && (t == 12 || t == 13 || t == 14 || t == 23 || t == 11 || t == 42 || t == 8);
 }
 
 bool dense_tc_supported(int t, int n_in, int n_out, const void* w) noexcept {
@@ -1175,7 +1181,7 @@ void dense_tc(int type, const void* w, const void* x, float* y, int n_in, int n_
 
 bool dense_tc_pair_supported(int t0, int t1, int n_in) noexcept {
     auto ok = [&](int t) { return t == 12 || t == 13 || t == 14 || t == 21 || t == 23 || t == 11 || t == 42 || t == 8; };
-    if (!ok(t0) || !ok(t1) || n_in <= 0 || n_in % 512 != 0) return false;
+    if (!kDenseTcCards || !ok(t0) || !ok(t1) || n_in <= 0 || n_in % 512 != 0) return false;
     const int tb = 16 * (n_in / 256) * std::max(sb_bytes_lq(t0), sb_bytes_lq(t1));
     return 128 + 8 * 16 * kMaxCols * 4 + 2048 + 2 * tb <= 99 * 1024;
 }

@@ -17,6 +17,7 @@
 // ends), the consumers write their rounded values into the tile and TMA stores write it out, so no thread waits on a
 // load or a store of its own; the tile's token scales are copied into shared memory at the block's start for the same
 // reason.  FP32 outputs go straight from the accumulators.
+#include "basalt/core/cuda_cc.hpp"   // BASALT_CUDA_CC: which compute capability this build is for
 #include "basalt/prefill/fp8_gemm.hpp"
 
 #include <cuda.h>
@@ -135,6 +136,14 @@ __device__ __forceinline__ int sw(int row, int byte) { return row * BK + (byte ^
 // BF16: the outputs are BF16 (Store rounds the product, Add widens the BF16 residual, adds in fp32 and rounds once)
 template <bool BF16>
 __global__ void __launch_bounds__(NT, 1) gemm_kernel(const __grid_constant__ Args p) {
+#if BASALT_CUDA_CC < 120
+    // No tensor copies, no mbarrier, no warp-specialized register reallocation and no block-scaled
+    // MMA below sm_120, so this pipeline has no Ampere form in this build.  Its launcher's capability
+    // gate keeps it from being reached; trapping rather than returning keeps a call from leaving zeros.
+    __trap();
+    return;
+#else
+
     extern __shared__ __align__(1024) unsigned char raw[];
     unsigned char* act = raw;
     unsigned char* wt = raw + ACT_BYTES;
@@ -335,7 +344,10 @@ __global__ void __launch_bounds__(NT, 1) gemm_kernel(const __grid_constant__ Arg
                 }
             }
     }
+
+#endif
 }
+
 
 size_t scale_off(int64_t rows, int64_t cols) { return ((size_t) rows * (size_t) cols + 15) & ~(size_t) 15; }
 

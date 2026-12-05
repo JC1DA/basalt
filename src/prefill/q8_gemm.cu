@@ -3,7 +3,18 @@
 // - Large shapes (>= 12 waves at 128x128): 16-warp unified 128x128 double-buffered TMA kernel (70 KiB SMEM, 128 regs, 0 spills).
 // - Smaller / narrower shapes: 2-CTA/SM warp-specialized 64x64 TMA kernel (35 KiB SMEM, ldmatrix.x4 A & B, 0 spills).
 // - Quantizer: vectorized 128-element warp quantizer (4 blocks of 32 floats per warp via float4/char4).
+#include "basalt/core/cuda_cc.hpp"   // BASALT_CUDA_CC: which compute capability this build is for
 #include "basalt/prefill/q8_gemm.hpp"
+
+// The two GEMM pipelines here are warp-specialized tensor-copy (TMA) kernels: below sm_120 there are no tensor
+// copies, no mbarrier and no block-scaled integer MMA, so this build does not compile them at all and their
+// launcher says so.  It follows the build's compute capability, not `__CUDA_ARCH__`, because the host half of
+// the file builds tensor maps by it too.
+#if BASALT_CUDA_CC < 120
+#define BASALT_Q8_TMA_KERNELS 0
+#else
+#define BASALT_Q8_TMA_KERNELS 1
+#endif
 
 #include <cuda.h>
 #include <cuda_fp16.h>
@@ -97,6 +108,7 @@ __device__ __forceinline__ void tma2d(void* dst, const TmaDesc* m, int k, int r,
 }
 __device__ __forceinline__ int sw(int row, int byte) { return row * BK + (byte ^ ((row & 7) << 4)); }
 
+#if BASALT_Q8_TMA_KERNELS
 __global__ __launch_bounds__(160, 2)
 void gemm_64x64_ws_kernel(const __grid_constant__ Args p) {
     constexpr int BT = 64, BR = 64, WT = 2, WR = 2;
@@ -261,7 +273,9 @@ void gemm_64x64_ws_kernel(const __grid_constant__ Args p) {
         }
     }
 }
+#endif
 
+#if BASALT_Q8_TMA_KERNELS
 __global__ __launch_bounds__(512, 1)
 void gemm_128x128_u16_kernel(const __grid_constant__ Args p) {
     constexpr int BT = 128, BR = 128, WR = 4;
@@ -411,6 +425,7 @@ void gemm_128x128_u16_kernel(const __grid_constant__ Args p) {
         }
     }
 }
+#endif
 
 __global__ void quantize_q8_planes_vec4_kernel(const float* __restrict__ x, int64_t rows, int64_t cols, int64_t ld,
                                                int64_t sc_ld, int8_t* __restrict__ codes, float* __restrict__ scales) {
@@ -547,12 +562,21 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
         basalt::log::error("basalt", "prefill q8: %d segments of %lld columns", nseg, (long long) w_cols);
         std::exit(1);
     }
+#if !BASALT_Q8_TMA_KERNELS
+    // No pipeline in this file can take the shape: the two GEMMs are sm_120 tensor-copy kernels (see
+    // BASALT_Q8_TMA_KERNELS) and the quantizer alone has nothing to multiply.  Stopping beats launching
+    // nothing and handing back the buffer the caller passed as the output.
+    basalt::log::error("basalt", "prefill q8: this build has no sm_120 GEMM pipeline");
+    std::exit(1);
+#endif
     static std::atomic<bool> configured[64];
     int dev = 0;
     cudaGetDevice(&dev);
     if (dev >= 0 && dev < 64 && !configured[dev].load(std::memory_order_acquire)) {
+#if BASALT_Q8_TMA_KERNELS
         cudaFuncSetAttribute(gemm_64x64_ws_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes<64, 64>());
         cudaFuncSetAttribute(gemm_128x128_u16_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes<128, 128>());
+#endif
         configured[dev].store(true, std::memory_order_release);
     }
     int tiles_128 = 0;
@@ -592,11 +616,13 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
     p.a_sc_ld = (int) act_scale_ld(rows);
     p.epi = (int) epi;
     const unsigned grid = (unsigned) (p.tok_tiles * p.total_tiles);
+#if BASALT_Q8_TMA_KERNELS
     if (use_128) {
         gemm_128x128_u16_kernel<<<grid, 512, smem_bytes<128, 128>(), (cudaStream_t) stream>>>(p);
     } else {
         gemm_64x64_ws_kernel<<<grid, 160, smem_bytes<64, 64>(), (cudaStream_t) stream>>>(p);
     }
+#endif
     ck("gemm");
 }
 

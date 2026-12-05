@@ -1,4 +1,5 @@
 // src/prefill/moe_mxfp8.cu - see include/basalt/prefill/moe_mxfp8.hpp.
+#include "basalt/core/cuda_cc.hpp"   // BASALT_CUDA_CC: which compute capability this build is for
 #include "basalt/prefill/moe_mxfp8.hpp"
 
 #include <cuda_fp16.h>
@@ -58,11 +59,20 @@ __device__ __forceinline__ void mma_mxfp8(float* c, const unsigned* a, unsigned 
                                           unsigned sfb) {
     constexpr unsigned short kBid = (unsigned short) KS;
     constexpr unsigned short kTid = 0;
+#if BASALT_CUDA_CC < 120
+    // The block-scaled MXFP8 instruction is Blackwell's; the E4M3 x E4M3 product on the BF16 tensor cores (the form
+    // prefill/fp4_bf16_mma.cuh gives the FP4 one) is not written for this kernel's planes yet.  Trapping keeps a call
+    // from quietly multiplying by nothing.
+    (void) c; (void) a; (void) b0; (void) b1; (void) sfa; (void) sfb;
+    __trap();
+    return;
+#else
     asm volatile("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
                  "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11,%12}, {%13}, {%14,%15};\n"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1),
                    "r"(sfa), "h"(kBid), "h"(kTid), "r"(sfb), "h"(kBid), "h"(kTid));
+#endif
 }
 
 // ---------------------------------------------------------------------------------------- planning & quantizer

@@ -3,6 +3,7 @@
 // Built WITHOUT fast math, like fused_gr.cu, so the hc arithmetic below is fused_gr.cu's expressions compiled the
 // same way.  The router part reproduces kernels built WITH fast math (the MMVF GEMV and the native top-10): those
 // operations are spelled out as the flush-to-zero PTX instructions that build emits.
+#include "basalt/core/cuda_cc.hpp"   // BASALT_CUDA_CC: which compute capability this build is for
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
@@ -984,6 +985,14 @@ constexpr int CAND_WORDS = 2 * NE + 2 * KT;   // hc_top10's shared memory per wa
 
 template <int T, bool DBG>
 __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_constant__ HcLaunch L) {
+#if BASALT_CUDA_CC < 120
+    // No tensor copies, no mbarrier, no warp-specialized register reallocation and no block-scaled
+    // MMA below sm_120, so this pipeline has no Ampere form in this build.  Its launcher's capability
+    // gate keeps it from being reached; trapping rather than returning keeps a call from leaving zeros.
+    __trap();
+    return;
+#else
+
     extern __shared__ __align__(128) char smem[];
     __shared__ __align__(8) uint64_t bars[2];   // the up slice's copy, the router rows
     __shared__ __align__(8) uint64_t dbars[WARPS];   // the down items' rows, per warp
@@ -1152,7 +1161,10 @@ __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_const
             __threadfence();
         }
     }
+
+#endif
 }
+
 
 #ifndef FZ_DEV_ONLY   // host side: another translation unit (the mid chain) takes only the device code
 using KernelFn = void (*)(HcLaunch);
@@ -1169,7 +1181,10 @@ int g_slot = 0;
 #ifndef FZ_DEV_ONLY   // host side: another translation unit (the mid chain) takes only the device code
 
 #ifndef HC_FUSED_READ
-bool hc_fused_q8_rows_ok() { return true; }
+// The fused item queue needs tensor copies and mbarriers (see hc_fused_kernel's guard).  Below sm_120 the callers take
+// their non-fused equivalent - the same operations as fused_gr_read_multi - so the hyper-connection math still runs, in
+// the kernels that have an Ampere form.
+bool hc_fused_q8_rows_ok() { return BASALT_CUDA_CC >= 120; }
 
 unsigned hc_fused_pub_arrivals() { return NRT; }
 #endif
