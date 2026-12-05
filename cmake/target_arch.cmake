@@ -24,13 +24,19 @@ endif()
 set(BASALT_CUDA_CC "")
 foreach(_a IN LISTS CMAKE_CUDA_ARCHITECTURES)
   string(REGEX REPLACE "[-a].*$" "" _base "${_a}")     # 120-real / 121a are still 120 / 121
-  if(NOT _base MATCHES "^(120|121)$" OR (BASALT_CUDA_CC AND NOT _base STREQUAL BASALT_CUDA_CC))
+  # SPIKE(sm80): accept 8.0 as the main card's capability, on top of the two Blackwell ones
+  if(NOT _base MATCHES "^(120|121|80)$" OR (BASALT_CUDA_CC AND NOT _base STREQUAL BASALT_CUDA_CC))
     message(FATAL_ERROR "CMAKE_CUDA_ARCHITECTURES is '${CMAKE_CUDA_ARCHITECTURES}': basalt builds for one compute capability, 12.0 or 12.1 (peer-arch kernels are compiled separately)")
   endif()
   set(BASALT_CUDA_CC ${_base})
 endforeach()
 # the architecture of the targets that use the FP4 / block-scaled tensor-core instructions
-set(BASALT_CUDA_ARCH_A "${BASALT_CUDA_CC}a-real")
+# SPIKE(sm80): only Blackwell has the 'a' (architecture-specific) suffix; pre-Blackwell builds use the plain one
+if(BASALT_CUDA_CC MATCHES "^12")
+  set(BASALT_CUDA_ARCH_A "${BASALT_CUDA_CC}a-real")
+else()
+  set(BASALT_CUDA_ARCH_A "${BASALT_CUDA_CC}-real")
+endif()
 add_compile_definitions(BASALT_CUDA_CC=${BASALT_CUDA_CC})
 if(BASALT_ARM64)
   include(${CMAKE_CURRENT_LIST_DIR}/arm64.cmake)
