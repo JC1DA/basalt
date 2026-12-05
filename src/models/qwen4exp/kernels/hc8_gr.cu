@@ -18,6 +18,18 @@
 #include <cstdlib>
 #include "basalt/log.hpp"
 
+// Below sm_90 there are no thread-block clusters.  The down phase runs as a cluster of MAX_HC CTAs per row group - CTA c
+// owns stream c's columns and its partials are read by the cluster's other CTAs through distributed shared memory - so
+// without clusters one CTA takes the group and computes the streams one after another, keeping every stream's partials in
+// its own shared memory.  See hc8_down.
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
+#define BASALT_HC_NO_CLUSTER 0
+#define BASALT_HC_CLUSTER_DIMS __cluster_dims__(MAX_HC, 1, 1)
+#else
+#define BASALT_HC_NO_CLUSTER 1
+#define BASALT_HC_CLUSTER_DIMS
+#endif
+
 namespace basalt::kernels {
 namespace {
 
@@ -91,13 +103,19 @@ __host__ __device__ constexpr int log2_of(int p) { return p <= 1 ? 0 : 1 + log2_
 // partials in the cluster's shared memory, scaling each stream's by its rsqrt.  So each CTA moves one stream's
 // activations once, and nothing goes through global memory or atomics.  A thread takes 4-column slices, consecutive
 // threads consecutive slices (every load coalesced).  Cluster 0 writes rs.
+// Streams [c_first, c_hi): with clusters that is exactly one stream, this CTA's, whose partials the cluster's other CTAs
+// read through distributed shared memory.  Below sm_90 a CTA is called with all of the group's streams and keeps each
+// stream's partials in its own shared memory - the slice order, the reduce-scatters and the ascending-stream sum are the
+// cluster's, unchanged, and only the CTA count differs.
 template <int TT>
-__device__ void hc8_down(const Hc8Gr& p, int c, int grp) {
+__device__ void hc8_down(const Hc8Gr& p, int c_first, int c_hi, int grp) {
     namespace cg = cooperative_groups;
     constexpr int NW = DOWN_THREADS / 32;
     __shared__ float red[NW][DOWN_ROWS + 1][TT];   // the rows' dot products, then the sum of squares
-    __shared__ float part[DOWN_ROWS + 1][TT];
+    __shared__ float part[MAX_HC][DOWN_ROWS + 1][TT];   // one stream's: the rows' dot products, then the sum of squares
+#if !BASALT_HC_NO_CLUSTER
     cg::cluster_group cl = cg::this_cluster();
+#endif
     const int D = p.n * p.hc, nrows = p.lr + p.ninj, ns = p.n / 4;
     const int8_t* q[DOWN_ROWS];
     const uint16_t* s[DOWN_ROWS];
@@ -108,6 +126,10 @@ __device__ void hc8_down(const Hc8Gr& p, int c, int grp) {
         else { q[r] = p.qi + (size_t) (k - p.lr) * D; s[r] = p.si + (size_t) (k - p.lr) * p.si_row; }
     }
     const int t0 = p.t_base + (int) blockIdx.z * TT;
+#if BASALT_HC_NO_CLUSTER
+#pragma unroll 1   // one stream at a time: unrolling the four keeps four streams' accumulators live at once
+#endif
+    for (int c = c_first; c < c_hi; ++c) {
     float acc[DOWN_ROWS + 1][TT], wt[TT];
 #pragma unroll
     for (int t = 0; t < TT; ++t) {
@@ -169,15 +191,29 @@ __device__ void hc8_down(const Hc8Gr& p, int c, int grp) {
         const int r = threadIdx.x / TT, t = threadIdx.x % TT;
         float v = 0.0f;
         for (int w = 0; w < NW; ++w) v += red[w][r][t];
-        part[r][t] = v;
+        part[c - c_first][r][t] = v;
     }
+#if BASALT_HC_NO_CLUSTER
+    __syncthreads();   // every warp has finished reading the reductions before the next stream overwrites them
+#else
     cl.sync();
+#endif
+    if (c + 1 < c_hi) continue;   // the group's partials are complete: finish its rows
+
     for (int i = threadIdx.x; i < DOWN_ROWS * TT; i += DOWN_THREADS) {
         const int r = i / TT, t = i % TT, k = grp * DOWN_ROWS + r;
-        if (r % MAX_HC != c || k >= nrows) continue;
+#if BASALT_HC_NO_CLUSTER
+        if (k >= nrows) continue;   // one CTA takes every row of the group, not one row in MAX_HC
+#else
+        if (r % MAX_HC != c_first || k >= nrows) continue;
+#endif
         float v = 0.0f;
         for (int cc = 0; cc < p.hc; ++cc) {
-            const float* rp = cl.map_shared_rank(&part[0][0], cc);
+#if BASALT_HC_NO_CLUSTER
+            const float* rp = &part[cc][0][0];   // this CTA computed every stream's partials itself
+#else
+            const float* rp = cl.map_shared_rank(&part[0][0][0], cc);
+#endif
             v = fmaf(rsqrtf(rp[DOWN_ROWS * TT + t] / (float) p.n + p.eps), rp[r * TT + t], v);
         }
         if (k < p.lr) {
@@ -187,13 +223,22 @@ __device__ void hc8_down(const Hc8Gr& p, int c, int grp) {
             p.inj_out[t0 + t][k - p.lr] = v;
         }
     }
-    if (grp == 0 && c < p.hc && threadIdx.x < TT)
-        p.rs[t0 + threadIdx.x][c] = rsqrtf(part[DOWN_ROWS][threadIdx.x] / (float) p.n + p.eps);
+    if (grp == 0)
+        for (int cs = c_first; cs < c_hi; ++cs)
+            if (cs < p.hc && threadIdx.x < TT)
+                p.rs[t0 + threadIdx.x][cs] = rsqrtf(part[cs - c_first][DOWN_ROWS][threadIdx.x] / (float) p.n + p.eps);
+#if !BASALT_HC_NO_CLUSTER
     cl.sync();   // the other CTAs have read this one's partials
+#endif
+    }   // for each stream this CTA owns
 }
 template <int TT>
-__global__ void __cluster_dims__(MAX_HC, 1, 1) __launch_bounds__(DOWN_THREADS) hc8_down_kernel(Hc8Gr p) {
-    hc8_down<TT>(p, blockIdx.x, blockIdx.y);
+__global__ void BASALT_HC_CLUSTER_DIMS __launch_bounds__(DOWN_THREADS) hc8_down_kernel(Hc8Gr p) {
+#if BASALT_HC_NO_CLUSTER
+    hc8_down<TT>(p, 0, MAX_HC, (int) blockIdx.y);
+#else
+    hc8_down<TT>(p, (int) blockIdx.x, (int) blockIdx.x + 1, (int) blockIdx.y);
+#endif
 }
 
 // One warp per output column d: the hc rows c*n + d as 16-byte chunks spread over the lanes, loaded before lo is staged in
@@ -354,13 +399,14 @@ bool hc8_gr_read_multi(const FusedGrArgs* a, int n_tok, int64_t n_embd, int64_t 
     // whole tiles of 8 tokens side by side in one launch pair, then the rest: every token's values are the same
     // operations whatever its tile or the window's width
     const int full = n_tok / TILE, rest = n_tok % TILE;
+    const unsigned down_ctas = BASALT_HC_NO_CLUSTER ? 1u : (unsigned) MAX_HC;   // one CTA per group without clusters
     if (full > 0) {
         p.t_base = 0;
-        hc8_down_kernel<TILE><<<dim3((unsigned) MAX_HC, rows, (unsigned) full), DOWN_THREADS, 0, st>>>(p);
+        hc8_down_kernel<TILE><<<dim3(down_ctas, rows, (unsigned) full), DOWN_THREADS, 0, st>>>(p);
         hc8_up_kernel<TILE><<<dim3(cols, 1, (unsigned) full), UP_THREADS, 0, st>>>(p);
     }
     p.t_base = full * TILE;
-    const dim3 down_grid((unsigned) MAX_HC, rows), up_grid(cols);
+    const dim3 down_grid(down_ctas, rows), up_grid(cols);
     switch (rest) {
         case 0: break;
         case 1: hc8_down_kernel<1><<<down_grid, DOWN_THREADS, 0, st>>>(p); hc8_up_kernel<1><<<up_grid, UP_THREADS, 0, st>>>(p); break;
