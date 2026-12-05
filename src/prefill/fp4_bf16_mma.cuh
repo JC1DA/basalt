@@ -27,6 +27,9 @@
 
 namespace basalt::prefill {
 
+// The codes reach BF16 through the f32 decode of narrow_bf16.cuh, so this product exists exactly where that decode does.
+#if BASALT_NARROW_HAVE_F32_DECODE
+
 /// An E2M1 nibble as a magnitude: the low three bits are exponent and mantissa, bit 3 is the sign.
 __device__ __forceinline__ float f4_mag(unsigned nib) {
     const unsigned m = nib & 7u;
@@ -103,4 +106,5 @@ __device__ __forceinline__ void f4_a_frag(unsigned pair_lo, unsigned pair_hi, un
     a[3] = hi;
 }
 
+#endif  // BASALT_NARROW_HAVE_F32_DECODE
 }  // namespace basalt::prefill
