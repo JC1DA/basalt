@@ -13,6 +13,8 @@
 // shared memory at the block's start for the same reason.  FP32 outputs go straight from the accumulators.
 #include "basalt/prefill/fp4_dense.hpp"
 
+#include "basalt/core/cuda_cc.hpp"
+
 #include "basalt/kernels/silu.cuh"
 
 #include <cuda.h>
@@ -30,6 +32,8 @@
 
 #include "basalt/log.hpp"
 
+#include "fp4_bf16_mma.cuh"   // the BF16 replacement of the FP4 tensor-core instructions on pre-sm_120 builds
+
 namespace basalt::prefill::fp4_dense {
 namespace {
 
@@ -45,6 +49,16 @@ constexpr int kK64 = 2;                   // 64-value MMA steps per stage (stage
 constexpr int kScaleSlots = (kStages + 2) / 2;   // an activation scale tile (256 values) serves two stages
 constexpr int kScaleTileBytes = kBT * 16;        // 256 tokens x 16 groups
 
+// Below sm_120 there is no tensor-memory accelerator, no mbarrier and no block-scaled FP4 multiply: the warps fill their
+// own stages with cp.async, meet at __syncthreads, and multiply the same tiles on the BF16 tensor cores.  The tiles, the
+// swizzles, the fragment ownership and every rounding point stay as the FP4 kernel has them.  This follows the build's
+// compute capability, not `__CUDA_ARCH__`, because the host half of the file decides on tensor maps by it too.
+#if BASALT_CUDA_CC < 120
+#define BASALT_FP4_DENSE_AMPERE 1
+#else
+#define BASALT_FP4_DENSE_AMPERE 0
+#endif
+
 void ck(cudaError_t e, const char* what) {
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "fp4 dense: %s: %s", what, cudaGetErrorString(e));
@@ -57,44 +71,83 @@ void ck(cudaError_t e, const char* what) {
 __device__ __forceinline__ uint32_t smem_addr(const void* p) { return (uint32_t) __cvta_generic_to_shared(p); }
 
 __device__ __forceinline__ void mbar_init(uint64_t* b, uint32_t n) {
+#if BASALT_FP4_DENSE_AMPERE
+    (void) b; (void) n;   // no mbarrier below sm_120: the warps meet at __syncthreads
+#else
     asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(smem_addr(b)), "r"(n) : "memory");
+#endif
 }
 __device__ __forceinline__ void mbar_wait(uint64_t* b, uint32_t phase) {
+#if BASALT_FP4_DENSE_AMPERE
+    (void) b; (void) phase;
+#else
     asm volatile("{\n.reg .pred done;\nwait_loop_%=:\n"
                  "mbarrier.try_wait.parity.shared::cta.b64 done, [%0], %1, %2;\n"
                  "@done bra wait_done_%=;\nbra wait_loop_%=;\nwait_done_%=:\n}\n"
                  :
                  : "r"(smem_addr(b)), "r"(phase), "r"(0x989680u)
                  : "memory");
+#endif
 }
 __device__ __forceinline__ void mbar_arrive(uint64_t* b) {
+#if BASALT_FP4_DENSE_AMPERE
+    (void) b;
+#else
     asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(smem_addr(b)) : "memory");
+#endif
 }
 __device__ __forceinline__ void mbar_expect_tx(uint64_t* b, uint32_t bytes) {
+#if BASALT_FP4_DENSE_AMPERE
+    (void) b; (void) bytes;
+#else
     asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(smem_addr(b)), "r"(bytes) : "memory");
+#endif
 }
 // Each thread that read a stage with generic-proxy loads orders them before the async-proxy refill (the empty arrive
-// alone orders them only against generic writes).
-__device__ __forceinline__ void fence_reads_before_refill() { asm volatile("fence.proxy.async.shared::cta;" ::: "memory"); }
+// alone orders them only against generic writes).  Below sm_120 nothing refills through the async proxy: cp.async's own
+// wait orders what it wrote against the reads that follow.
+__device__ __forceinline__ void fence_reads_before_refill() {
+#if !BASALT_FP4_DENSE_AMPERE
+    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+#endif
+}
 
 __device__ __forceinline__ void tma_load_2d(void* dst, const CUtensorMap* map, int c0, int c1, uint64_t* bar) {
+#if BASALT_FP4_DENSE_AMPERE
+    (void) dst; (void) map; (void) c0; (void) c1; (void) bar;
+#else
     asm volatile("cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], [%4];"
                  :
                  : "r"(smem_addr(dst)), "l"(map), "r"(c0), "r"(c1), "r"(smem_addr(bar))
                  : "memory");
+#endif
 }
+
+#if BASALT_FP4_DENSE_AMPERE
+// One 16-byte piece of a stage from global memory; `fill` commits the group it issued and the K loop waits on it.
+template <int N> __device__ __forceinline__ void cp_wait() { asm volatile("cp.async.wait_group %0;" ::"n"(N) : "memory"); }
+__device__ __forceinline__ void cp16(void* dst, const void* src) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(smem_addr(dst)), "l"(src) : "memory");
+}
+#endif
 
 // The tile at `src` out to the map at (c0, c1); stores_read waits until every store issued has read its tile (the block
 // may then end).
 __device__ __forceinline__ void tma_store_2d(const CUtensorMap* map, int c0, int c1, const void* src) {
+#if BASALT_FP4_DENSE_AMPERE
+    (void) map; (void) c0; (void) c1; (void) src;   // the tile goes out through ordinary stores
+#else
     asm volatile("cp.async.bulk.tensor.2d.global.shared::cta.bulk_group [%0, {%1, %2}], [%3];"
                  :
                  : "l"(map), "r"(c0), "r"(c1), "r"(smem_addr(src))
                  : "memory");
+#endif
 }
 __device__ __forceinline__ void stores_read() {
+#if !BASALT_FP4_DENSE_AMPERE
     asm volatile("cp.async.bulk.commit_group;" ::: "memory");
     asm volatile("cp.async.bulk.wait_group.read 0;" ::: "memory");
+#endif
 }
 
 // 16 bytes to shared memory, the first `n` of them from src and zeros after
@@ -133,6 +186,12 @@ static_assert(alignof(CUtensorMap) >= 64, "CUtensorMap lost its alignas: the bui
 
 struct Params {
     TmaDesc a_codes, a_scales, b_codes[2], b_scales[2];
+    // The maps' own bases: a build with no tensor copies derives every source address from them (the row stride of both
+    // code planes is K/2 bytes, and a scale plane is rows * K/256 rows of 16 bytes).
+    const uint8_t* a_ptr;
+    const uint8_t* a_scale_ptr;
+    const uint8_t* w_ptr[2];
+    const uint8_t* b_scale_ptr[2];
     TmaDesc out;          // the BF16 output rows (SwiGLU's H, a BF16 product's rows or the BF16 add's residual)
     const float* gs;
     const float* ws[2];   // the matrix scales (SwiGLU: gate, up)
@@ -199,6 +258,119 @@ __global__ __launch_bounds__(kThreads, 1) void kernel(const __grid_constant__ Pa
     const int K = p.K;
     const int ktiles = K / 128;
 
+#if BASALT_FP4_DENSE_AMPERE
+    const int ct = (int) threadIdx.x - kProducerThreads;
+    const int lane = ct & 31, warp = ct >> 5;
+    const int warp_m = warp >> 1, warp_n = warp & 1;   // token quarter, row half
+    const bool consumes = ct >= 0;                     // the block's first warpgroup only stages and copies the tile
+    float acc[kMmaTokens][kMmaRows][4] = {};
+    const int live_fragments = min(kMmaTokens, (p.tokens - token_begin - warp_m * kWarpTokens + 15) / 16);
+    if constexpr (staged) {   // the tile's token scales, before anything else is in flight
+#pragma unroll 1
+        for (int i = threadIdx.x; i < kBT / 4; i += kThreads) {
+            const int t = token_begin + i * 4;
+            cp16z(sh.gs + i * 4, p.gs + t, min(max(p.tokens - t, 0), 4) * 4);
+        }
+        asm volatile("cp.async.commit_group;" ::: "memory");
+        cp_wait<0>();
+    }
+    // The stage a tensor copy would have put: the same swizzled 16-byte pieces of the code planes, the same scale tiles
+    // (one activation scale tile per two stages, read straight through: it is a contiguous run of the plane).
+    const auto fill = [&](int kt) {
+        const int stage = kt % kStages;
+        const int kb = p.K / 2;   // code bytes in a row of either plane
+        const uint8_t* a = p.a_ptr + (int64_t) token_begin * kb + (int64_t) kt * 64;
+#pragma unroll 1
+        for (int i = threadIdx.x; i < kBT * 4; i += kThreads) {
+            const int r = i >> 2, c = i & 3;
+            cp16(sh.a_codes[stage] + r * 64 + ((c ^ ((r >> 1) & 3)) << 4) + (i & 0), a + (int64_t) r * kb + c * 16);
+        }
+#pragma unroll 1
+        for (int b = 0; b < branches; ++b) {
+            const uint8_t* w = p.w_ptr[b] + (int64_t) row_begin * kb + (int64_t) kt * 64;
+            for (int i = threadIdx.x; i < loaded_rows * 4; i += kThreads) {
+                const int r = i >> 2, c = i & 3;
+                cp16(sh.b_codes[stage] + b * loaded_rows * 64 + r * 64 + ((c ^ ((r >> 1) & 3)) << 4),
+                     w + (int64_t) r * kb + c * 16);
+            }
+        }
+        if ((kt & 1) == 0) {
+            const uint8_t* s = p.a_scale_ptr + (int64_t) (tok_tile * (p.K / 256) + kt / 2) * kScaleTileBytes;
+            for (int i = threadIdx.x; i < kScaleTileBytes / 16; i += kThreads)
+                cp16((uint8_t*) sh.a_scale4[(kt / 2) % kScaleSlots] + i * 16, s + i * 16);
+        }
+#pragma unroll 1
+        for (int b = 0; b < branches; ++b) {
+            const uint8_t* s = p.b_scale_ptr[b] +
+                               (int64_t) ((row_begin / 128) * (p.K / 64) + kt * kK64) * 32 * 16;
+            for (int i = threadIdx.x; i < kBR * kK64 * 4 / 16; i += kThreads)
+                cp16((uint8_t*) sh.b_scales[stage][b] + i * 16, s + i * 16);
+        }
+        asm volatile("cp.async.commit_group;" ::: "memory");
+    };
+    fill(0);
+#pragma unroll 1
+    for (int kt = 0; kt < ktiles; ++kt) {
+        if (kt + 1 < ktiles) { fill(kt + 1); cp_wait<1>(); } else { cp_wait<0>(); }   // one stage ahead
+        __syncthreads();
+        const int stage = kt % kStages;
+        if (consumes) {
+#pragma unroll
+            for (int k64 = 0; k64 < kK64; ++k64) {
+                const int g = lane >> 2, c = lane & 3;
+                const uint8_t* ascs = (const uint8_t*) sh.a_scale4[(kt / 2) % kScaleSlots] + (kt & 1) * kK64 * 4 + k64 * 4;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {   // the four 16-value blocks of this 64-value step, in order
+                    unsigned bfr[kMmaRows][2];
+#pragma unroll
+                    for (int mn = 0; mn < kMmaRows; ++mn) {
+                        constexpr int per_branch = kMmaRows / branches;
+                        const int branch = mn / per_branch, fragment = mn % per_branch;
+                        const int pair_row = warp_n * (kWarpRows / branches) + fragment * 8;
+                        const int row = branch * loaded_rows + pair_row + g;
+                        const int lb = k64 * 32 + j * 8 + 2 * c;
+                        const int pb = ((lb >> 4) ^ ((row >> 1) & 3)) * 16 + (lb & 15);
+                        const int srow = (row_begin & 127) + pair_row + g;
+                        f4_pair_scaled(*(const uint16_t*) (sh.b_codes[stage] + row * 64 + pb),
+                                       sh.b_scales[stage][branch][(k64 * 32 + (srow & 31)) * 16 + (srow >> 5) * 4 + j],
+                                       bfr[mn][0], bfr[mn][1]);
+                    }
+#pragma unroll
+                    for (int mm = 0; mm < kMmaTokens; ++mm) {
+                        if (mm >= live_fragments) continue;   // dead tokens: their sums are never stored
+                        const int plane_row = warp_m * kWarpTokens + mm * 16;
+                        const int rl = plane_row + g, rh = rl + 8;
+                        const int lb = k64 * 32 + j * 8 + 2 * c;
+                        unsigned af[4];
+                        f4_a_frag(*(const uint16_t*) (sh.a_codes[stage] + rl * 64 +
+                                                      (((lb >> 4) ^ ((rl >> 1) & 3)) << 4) + (lb & 15)),
+                                  *(const uint16_t*) (sh.a_codes[stage] + rh * 64 +
+                                                      (((lb >> 4) ^ ((rh >> 1) & 3)) << 4) + (lb & 15)),
+                                  ascs[rl * 16 + j], ascs[rh * 16 + j], af);
+#pragma unroll
+                        for (int mn = 0; mn < kMmaRows; ++mn) mma_bf16_k16(acc[mm][mn], af, bfr[mn]);
+                    }
+                }
+            }
+        }
+        __syncthreads();   // every warp has left this stage: `fill` may put the next one there
+    }
+    if constexpr (staged) {
+        if constexpr (ADD) {   // the residual tile in place of the tensor copy, the swizzle the store uses
+            const __nv_bfloat16* ob = SWIGLU ? p.hdst : (const __nv_bfloat16*) p.dst;
+#pragma unroll 1
+            for (int i = threadIdx.x; i < slabs * kBT * 8; i += kThreads) {
+                const int s = i / (kBT * 8), rem = i % (kBT * 8);
+                const int tl = rem >> 3, piece = rem & 7;
+                const int t = token_begin + tl;
+                if (t >= p.tokens) continue;
+                *reinterpret_cast<uint4*>(tile + s * kSlabBytes + tl * 128 + ((piece ^ (tl & 7)) << 4)) =
+                    *reinterpret_cast<const uint4*>(ob + (int64_t) t * p.ld + row_begin + s * kSlabRows + piece * 8);
+            }
+        }
+        __syncthreads();
+    }
+#else
     if (threadIdx.x == 0) {
 #pragma unroll
         for (int s = 0; s < kStages; ++s) {
@@ -371,11 +543,15 @@ __global__ __launch_bounds__(kThreads, 1) void kernel(const __grid_constant__ Pa
         return;
     }
 
+#endif
     // The epilogue straight from the accumulators: thread (lane) holds tokens lane / 4 and lane / 4 + 8 of each 16-token
     // fragment, weight rows 2 * (lane & 3) and +1 of each 8-row fragment.  The scale is a rounded multiply, and the
     // add after it a separate rounded add, so a column's bits do not depend on whether its tile is full.
     const float s0 = *p.ws[0];
     const float s1 = SWIGLU ? *p.ws[1] : 0.0f;
+#if BASALT_FP4_DENSE_AMPERE
+    if (consumes) {   // the staging warps hold no product
+#endif
     if constexpr (staged) {
         // Into the block's tile, a token row at a time.  A token past the call has a zero scale: its rows are written
         // too (the store leaves them out), so the loops have no branch and the rows' arithmetic runs side by side.
@@ -466,6 +642,22 @@ __global__ __launch_bounds__(kThreads, 1) void kernel(const __grid_constant__ Pa
                 }
             }
     }
+#if BASALT_FP4_DENSE_AMPERE
+    }
+    if constexpr (staged) {   // the block's tile out, in place of the tensor store: 16-byte pieces, the map ended at the call
+        __syncthreads();
+        __nv_bfloat16* ob = SWIGLU ? p.hdst : (__nv_bfloat16*) p.dst;
+#pragma unroll 1
+        for (int i = threadIdx.x; i < slabs * kBT * 8; i += kThreads) {
+            const int s = i / (kBT * 8), rem = i % (kBT * 8);
+            const int tl = rem >> 3, piece = rem & 7;
+            const int t = token_begin + tl;
+            if (t >= p.tokens) continue;
+            *reinterpret_cast<uint4*>(ob + (int64_t) t * p.ld + row_begin + s * kSlabRows + piece * 8) =
+                *reinterpret_cast<const uint4*>(tile + s * kSlabBytes + tl * 128 + ((piece ^ (tl & 7)) << 4));
+        }
+    }
+#endif
 }
 
 // One warp per token row (and per padding row of the last scale tile).  Token scale g = amax / (6 * 448); per 16 values
@@ -571,9 +763,13 @@ __global__ void quantize_kernel(const In* __restrict__ x, uint8_t* __restrict__ 
         uint32_t w[2] = {0, 0};
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
+#if BASALT_FP4_DENSE_AMPERE
+            const unsigned short c = f4x2_bytes(v[2 * j] * inv, v[2 * j + 1] * inv);
+#else
             unsigned short c;
             asm("{ .reg .b8 t; cvt.rn.satfinite.e2m1x2.f32 t, %2, %1; cvt.u16.u8 %0, t; }"
                 : "=h"(c) : "f"(v[2 * j] * inv), "f"(v[2 * j + 1] * inv));   // the first source is the high nibble
+#endif
             w[j >> 2] |= (uint32_t) (c & 0xff) << (8 * (j & 3));
         }
         *reinterpret_cast<uint2*>(codes + r * (cols / 2) + 8 * b) = make_uint2(w[0], w[1]);
@@ -604,6 +800,13 @@ EncodeFn encode_fn() {
 TmaDesc map_2d(const void* base, uint64_t cols, uint64_t rows, uint64_t stride, uint32_t box_c, uint32_t box_r,
                CUtensorMapSwizzle swizzle, CUtensorMapL2promotion promo, const char* what,
                CUtensorMapDataType type = CU_TENSOR_MAP_DATA_TYPE_UINT8) {
+#if BASALT_FP4_DENSE_AMPERE
+    // No tensor maps below sm_120 (the driver has no encoder for a card without tensor copies, and the kernel's own
+    // cp.async loads derive every address from the planes' bases).
+    (void) base; (void) cols; (void) rows; (void) stride; (void) box_c; (void) box_r; (void) swizzle; (void) promo;
+    (void) what; (void) type;
+    return TmaDesc{};
+#else
     const EncodeFn f = encode_fn();
     if (f == nullptr) {
         basalt::log::error("basalt", "fp4 dense: cuTensorMapEncodeTiled is unavailable");
@@ -620,6 +823,7 @@ TmaDesc map_2d(const void* base, uint64_t cols, uint64_t rows, uint64_t stride, 
     TmaDesc d;
     std::memcpy(&d, &m, sizeof d);
     return d;
+#endif
 }
 
 int64_t padded(int64_t tokens) { return (tokens + kBT - 1) / kBT * kBT; }
@@ -637,6 +841,10 @@ template <bool SWIGLU, bool ADD, bool BF = false> void launch(Params p, const vo
     }
     const uint8_t* a = (const uint8_t*) act;
     const int64_t code_bytes = tokens * (K / 2);
+    p.a_ptr = a;
+    p.a_scale_ptr = a + code_bytes;
+    p.w_ptr[0] = (const uint8_t*) w0;
+    p.w_ptr[1] = SWIGLU ? (const uint8_t*) w1 : (const uint8_t*) w0;
     p.a_codes = map_2d(a, K / 2, tokens, K / 2, 64, kBT, CU_TENSOR_MAP_SWIZZLE_64B, CU_TENSOR_MAP_L2_PROMOTION_NONE, "activation codes");
     p.a_scales = map_2d(a + code_bytes, 256, padded(tokens) / kBT * (K / 256) * 16, 256, 256, 16,
                         CU_TENSOR_MAP_SWIZZLE_NONE, CU_TENSOR_MAP_L2_PROMOTION_NONE, "activation scales");
@@ -646,6 +854,7 @@ template <bool SWIGLU, bool ADD, bool BF = false> void launch(Params p, const vo
         p.b_codes[b] = map_2d(wb, K / 2, rows, K / 2, 64, loaded_rows, CU_TENSOR_MAP_SWIZZLE_64B, CU_TENSOR_MAP_L2_PROMOTION_L2_128B, "weight codes");
         p.b_scales[b] = map_2d(wb + rows * K / 2, 16, (uint64_t) rows * K / 256, 16, 16, 64, CU_TENSOR_MAP_SWIZZLE_NONE,
                                CU_TENSOR_MAP_L2_PROMOTION_NONE, "weight scales");
+        p.b_scale_ptr[b] = wb + rows * K / 2;
     }
     if constexpr (SWIGLU || BF) {   // the BF16 rows a block's tile is stored to (and, for the add, loaded from)
         const void* out = SWIGLU ? (const void*) p.hdst : (const void*) p.dst;

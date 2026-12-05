@@ -5,6 +5,8 @@
 // Adapted from Infernix (Ian Ranson and contributors), Apache-2.0: see THIRD_PARTY_LICENSES.
 #include "basalt/prefill/moe_fp4.hpp"
 
+#include "fp4_bf16_mma.cuh"   // the BF16 replacement of the FP4 tensor-core instructions on pre-sm_120 builds
+
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -52,12 +54,20 @@ __device__ __forceinline__ void ldmatrix_x4(unsigned& r0, unsigned& r1, unsigned
 // c += A (16 tokens x 64 values, E2M1 with a UE4M3 scale per 16) * B (64 x 8 weight rows, same format)
 __device__ __forceinline__ void mma_fp4(float* c, const unsigned* a, unsigned b0, unsigned b1, unsigned sfa,
                                         unsigned sfb) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1200
+    // The FP4 instruction is replaced whole by the BF16 walk of its four blocks (fp4_bf16_mma.cuh), which takes the
+    // shared planes rather than these fragments, so no kernel below sm_120 calls this.  Trapping rather than returning
+    // keeps a new caller from quietly multiplying by nothing: an unported kernel's output would otherwise be zeros.
+    (void) c; (void) a; (void) b0; (void) b1; (void) sfa; (void) sfb;
+    __trap();
+#else
     constexpr unsigned short kId = 0;
     asm volatile("mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3 "
                  "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11,%12}, {%13}, {%14,%15};\n"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(sfa), "h"(kId), "h"(kId),
                    "r"(sfb), "h"(kId), "h"(kId));
+#endif
 }
 
 __device__ __forceinline__ void cp_async8(void* dst, const void* src) {
@@ -136,9 +146,13 @@ __device__ __forceinline__ void e2m1_block(const float* x, float inv, uint32_t* 
     w[0] = w[1] = 0;
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1200
+        const unsigned short c = f4x2_bytes(x[j] * inv, x[j + 8] * inv);   // the instruction's rule, in the header
+#else
         unsigned short c;
         asm("{ .reg .b8 t; cvt.rn.satfinite.e2m1x2.f32 t, %2, %1; cvt.u16.u8 %0, t; }"
             : "=h"(c) : "f"(x[j] * inv), "f"(x[j + 8] * inv));
+#endif
         w[j >> 2] |= (uint32_t) (c & 0xff) << (8 * (j & 3));
     }
 }
@@ -259,9 +273,13 @@ __global__ void quantize_kernel(const float* __restrict__ x, const int32_t* __re
             }
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1200
+                const unsigned short c = f4x2_bytes(v[j], v[j + 8]);
+#else
                 unsigned short c;
                 asm("{ .reg .b8 t; cvt.rn.satfinite.e2m1x2.f32 t, %2, %1; cvt.u16.u8 %0, t; }"
                     : "=h"(c) : "f"(v[j]), "f"(v[j + 8]));
+#endif
                 w[j >> 2] |= (uint32_t) (c & 0xff) << (8 * (j & 3));
             }
         }
@@ -590,17 +608,53 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel(const GemmArgs a) {
         for (int s = 0; s < 2; ++s) {
             if (s == 1 && kt == nkt - 1 && (a.w_cols & (kKTile - 1))) break;   // a half last k-tile
             unsigned b0[4], b1[4], sb[4];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1200
+            const uint8_t* bp[4];
+#endif
 #pragma unroll
             for (int r = 0; r < 4; ++r) {
                 const int sr = b_tile_row<SWIGLU>(warp_n, r) + group;
                 const int odd = (int) (((uintptr_t) (w_src + (size_t) b_row<SWIGLU>(rb, sr, a.half) * row_bytes + (size_t) kt * kBRowBytes) >> 3) & 1u);
                 const uint8_t* p = bs + sr * kBRowStride + (odd << 3) + s * 36;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1200
+                bp[r] = p;   // the BF16 path takes its own slices of the row, block by block
+#else
                 b0[r] = *(const uint32_t*) (p + 4 + 4 * tig);
                 b1[r] = *(const uint32_t*) (p + 20 + 4 * tig);
+#endif
                 // scale bytes: bit 7 ignored, 0x7F (NaN in hardware) as 0
                 unsigned v = *(const uint32_t*) p & 0x7f7f7f7fu;
                 sb[r] = v & ~__vcmpeq4(v, 0x7f7f7f7fu);
             }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1200
+            // No FP4 tensor cores: the half's four 16-value blocks multiply on the BF16 tensor cores in ascending block
+            // order, each code scaled by its own UE4M3 byte (exact in BF16) out of the planes this stage already holds.
+            // The weight fragments serve both terms, as on Blackwell, and one 16-bit load covers the four values of a
+            // block a thread owns, because a plane row keeps v and v + 8 in one byte.
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                unsigned bf4[4][2];
+#pragma unroll
+                for (int r = 0; r < 4; ++r)
+                    f4_pair_scaled(*(const uint16_t*) (bp[r] + 4 + j * 8 + 2 * tig), (unsigned) ((sb[r] >> (8 * j)) & 0xFFu),
+                                   bf4[r][0], bf4[r][1]);
+#pragma unroll
+                for (int u = 0; u < TM; ++u) {
+                    const uint8_t* as = as0 + u * kBlockTiles * kAStage;
+#pragma unroll
+                    for (int mt = 0; mt < 4; ++mt) {
+                        const int rl = mt * 16 + group, rh = rl + 8;
+                        const uint8_t* sc = as + kACodeBytes + 4 * s + j;
+                        unsigned af[4];
+                        f4_a_frag(*(const uint16_t*) (as + rl * 64 + swz(rl, s * 32 + j * 8 + 2 * tig)),
+                                  *(const uint16_t*) (as + rh * 64 + swz(rh, s * 32 + j * 8 + 2 * tig)),
+                                  sc[rl * 8], sc[rh * 8], af);
+#pragma unroll
+                        for (int r = 0; r < 4; ++r) mma_bf16_k16(acc[mt][r], af, bf4[r]);
+                    }
+                }
+            }
+#else
 #pragma unroll
             for (int u = 0; u < TM; ++u) {   // the weight fragments serve both terms
                 const uint8_t* as = as0 + u * kBlockTiles * kAStage;
@@ -617,6 +671,7 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel(const GemmArgs a) {
 #pragma unroll
                     for (int r = 0; r < 4; ++r) mma_fp4(acc[mt][r], af[mt], b0[r], b1[r], asc[mt], sb[r]);
             }
+#endif
         }
     }
     cp_wait<0>();
@@ -795,13 +850,20 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel_256(const GemmArgs a)
             for (int s = 0; s < 2; ++s) {
                 if (s == 1 && kt == nkt - 1 && (a.w_cols & (kKTile - 1))) break;   // a half last k-tile
                 unsigned b0[8], b1[8], sb[8];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1200
+                const uint8_t* bp[8];
+#endif
 #pragma unroll
                 for (int r = 0; r < 8; ++r) {
                     const int sr = b_tile_row256<SWIGLU>(warp_n, r) + group;
                     // the row's k-tile sits at its source address's offset in its 16-byte chunk (a k-tile is 72 bytes)
                     const uint8_t* p = bs + sr * kBRowStride256 + ((row_shift[r] + 8 * kt) & 15) + s * 36;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1200
+                    bp[r] = p;   // the BF16 path takes its own slices of the row, block by block
+#else
                     b0[r] = *(const uint32_t*) (p + 4 + 4 * tig);
                     b1[r] = *(const uint32_t*) (p + 20 + 4 * tig);
+#endif
                     unsigned v = *(const uint32_t*) p & 0x7f7f7f7fu;
                     sb[r] = v & ~__vcmpeq4(v, 0x7f7f7f7fu);
                 }
@@ -816,10 +878,39 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel_256(const GemmArgs a)
                                     smem_addr(as + row * 64 + swz(row, s * 32 + a_col)));
                         asc[mt] = *(const uint32_t*) (as + kACodeBytes + (mt * 16 + sfa_row) * 8 + 4 * s);
                     }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1200
+                        // No FP4 tensor cores: the half's four 16-value blocks multiply on the BF16 tensor cores in
+                        // ascending block order, each code scaled by its own UE4M3 byte (exact in BF16) out of the planes
+                        // this stage already holds; one 16-bit load covers the four values of a block a thread owns.
+#pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            unsigned bf4[8][2];
+#pragma unroll
+                            for (int r = 0; r < 8; ++r)
+                                f4_pair_scaled(*(const uint16_t*) (bp[r] + 4 + j * 8 + 2 * tig),
+                                               (unsigned) ((sb[r] >> (8 * j)) & 0xFFu), bf4[r][0], bf4[r][1]);
+#pragma unroll
+                            for (int u = 0; u < 2; ++u) {
+                                const uint8_t* as = as0 + u * kBlockTiles * kAStage;
+#pragma unroll
+                                for (int mt = 0; mt < 4; ++mt) {
+                                    const int rl = mt * 16 + group, rh = rl + 8;
+                                    const uint8_t* sc = as + kACodeBytes + 4 * s + j;
+                                    unsigned af[4];
+                                    f4_a_frag(*(const uint16_t*) (as + rl * 64 + swz(rl, s * 32 + j * 8 + 2 * tig)),
+                                              *(const uint16_t*) (as + rh * 64 + swz(rh, s * 32 + j * 8 + 2 * tig)),
+                                              sc[rl * 8], sc[rh * 8], af);
+#pragma unroll
+                                    for (int r = 0; r < 8; ++r) mma_bf16_k16(acc[mt][r], af, bf4[r]);
+                                }
+                            }
+                        }
+#else
 #pragma unroll
                     for (int mt = 0; mt < 4; ++mt)
 #pragma unroll
                         for (int r = 0; r < 8; ++r) mma_fp4(acc[mt][r], af[mt], b0[r], b1[r], asc[mt], sb[r]);
+#endif
                 }
             }
         }
@@ -978,13 +1069,20 @@ __global__ __launch_bounds__(kThreads, 1) void batch_gemm_kernel(const BatchGemm
 #pragma unroll
         for (int s = 0; s < 2; ++s) {
             unsigned b0r[4], b1r[4], sb[4];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1200
+            const uint8_t* bp[4];
+#endif
 #pragma unroll
             for (int r = 0; r < 4; ++r) {
                 const int sr = b_tile_row<SWIGLU>(warp_n, r) + group;
                 const int odd = (int) (((uintptr_t) (w_src + (size_t) b_row<SWIGLU>(rb, sr, a.half) * row_bytes + (size_t) kt * kBRowBytes) >> 3) & 1u);
                 const uint8_t* p = bs + sr * kBRowStride + (odd << 3) + s * 36;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1200
+                bp[r] = p;
+#else
                 b0r[r] = *(const uint32_t*) (p + 4 + 4 * tig);
                 b1r[r] = *(const uint32_t*) (p + 20 + 4 * tig);
+#endif
                 unsigned v = *(const uint32_t*) p & 0x7f7f7f7fu;
                 sb[r] = v & ~__vcmpeq4(v, 0x7f7f7f7fu);
             }
@@ -996,10 +1094,33 @@ __global__ __launch_bounds__(kThreads, 1) void batch_gemm_kernel(const BatchGemm
                             smem_addr(as + row * 64 + swz(row, s * 32 + a_col)));
                 asc[mt] = *(const uint32_t*) (as + kACodeBytes + (mt * 16 + sfa_row) * 8 + 4 * s);
             }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1200
+            // as in gemm_kernel: the four blocks of the half on the BF16 tensor cores, in order, each code scaled first
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                unsigned bf4[4][2];
+#pragma unroll
+                for (int r = 0; r < 4; ++r)
+                    f4_pair_scaled(*(const uint16_t*) (bp[r] + 4 + j * 8 + 2 * tig), (unsigned) ((sb[r] >> (8 * j)) & 0xFFu),
+                                   bf4[r][0], bf4[r][1]);
+#pragma unroll
+                for (int mt = 0; mt < 4; ++mt) {
+                    const int rl = mt * 16 + group, rh = rl + 8;
+                    const uint8_t* sc = as + kACodeBytes + 4 * s + j;
+                    unsigned af[4];
+                    f4_a_frag(*(const uint16_t*) (as + rl * 64 + swz(rl, s * 32 + j * 8 + 2 * tig)),
+                              *(const uint16_t*) (as + rh * 64 + swz(rh, s * 32 + j * 8 + 2 * tig)),
+                              sc[rl * 8], sc[rh * 8], af);
+#pragma unroll
+                    for (int r = 0; r < 4; ++r) mma_bf16_k16(acc[mt][r], af, bf4[r]);
+                }
+            }
+#else
 #pragma unroll
             for (int mt = 0; mt < 4; ++mt)
 #pragma unroll
                 for (int r = 0; r < 4; ++r) mma_fp4(acc[mt][r], af[mt], b0r[r], b1r[r], asc[mt], sb[r]);
+#endif
         }
     }
     cp_wait<0>();
