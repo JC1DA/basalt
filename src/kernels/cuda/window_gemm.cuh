@@ -89,14 +89,30 @@ __device__ __forceinline__ void mma(float (&d)[4], unsigned a0, unsigned a1, uns
 __device__ __forceinline__ unsigned s8x2_bf16(unsigned x) {
     const float f0 = __int_as_float(0x4B000000 | ((x ^ 0x80u) & 0xffu)) - 8388736.0f;
     const float f1 = __int_as_float(0x4B000000 | (((x >> 8) ^ 0x80u) & 0xffu)) - 8388736.0f;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+    // below sm_90 there is no cvt.rn.bf16x2.f32: the intrinsic rounds each half the same way
+    const __nv_bfloat162 h2 = __floats2bfloat162_rn(f0, f1);
+    return *reinterpret_cast<const unsigned*>(&h2);
+#else
     unsigned h;
     asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(h) : "f"(f1), "f"(f0));
     return h;
+#endif
 }
 __device__ __forceinline__ unsigned bf16x2_mul(unsigned a, unsigned b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+    // no mul.rn.bf16x2 below sm_90: each half multiplies in f32 - exact for two bf16 operands, whose product needs at
+    // most 16 significant bits against f32's 24 - and rounds once to bf16, the same round-to-nearest-even step
+    const __nv_bfloat162 xa(a & 0xFFFFu, a >> 16), yb(b & 0xFFFFu, b >> 16);
+    const __nv_bfloat162 d = __floats2bfloat162_rn(
+        __fmul_rn(__bfloat162float(__low2bfloat16(xa)), __bfloat162float(__low2bfloat16(yb))),
+        __fmul_rn(__bfloat162float(__high2bfloat16(xa)), __bfloat162float(__high2bfloat16(yb))));
+    return *reinterpret_cast<const unsigned*>(&d);
+#else
     unsigned d;
     asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(d) : "r"(a), "r"(b));
     return d;
+#endif
 }
 __device__ __forceinline__ uint4 ld_nc16(const void* p) {
     uint4 v;
