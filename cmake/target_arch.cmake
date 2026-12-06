@@ -24,9 +24,9 @@ endif()
 set(BASALT_CUDA_CC "")
 foreach(_a IN LISTS CMAKE_CUDA_ARCHITECTURES)
   string(REGEX REPLACE "[-a].*$" "" _base "${_a}")     # 120-real / 121a are still 120 / 121
-  # SPIKE(sm80): accept 8.0 as the main card's capability, on top of the two Blackwell ones
-  if(NOT _base MATCHES "^(120|121|80)$" OR (BASALT_CUDA_CC AND NOT _base STREQUAL BASALT_CUDA_CC))
-    message(FATAL_ERROR "CMAKE_CUDA_ARCHITECTURES is '${CMAKE_CUDA_ARCHITECTURES}': basalt builds for one compute capability, 12.0 or 12.1 (peer-arch kernels are compiled separately)")
+  # SPIKE(sm80): accept Ampere as the main card's capability, on top of the two Blackwell ones
+  if(NOT _base MATCHES "^(120|121|80|86)$" OR (BASALT_CUDA_CC AND NOT _base STREQUAL BASALT_CUDA_CC))
+    message(FATAL_ERROR "CMAKE_CUDA_ARCHITECTURES is '${CMAKE_CUDA_ARCHITECTURES}': basalt builds for one compute capability, 12.0, 12.1, 8.0 or 8.6 (peer-arch kernels are compiled separately)")
   endif()
   set(BASALT_CUDA_CC ${_base})
 endforeach()
