@@ -6,6 +6,7 @@
 #pragma once
 
 #include "basalt/log.hpp"
+#include "basalt/core/cuda_cc.hpp"   // BASALT_CUDA_CC: which compute capability this build is for
 #include <cuda.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -122,6 +123,14 @@ __device__ __forceinline__ void mma_fp8_e4m3(float& c0, float& c1, float& c2, fl
     constexpr unsigned kUnitScale8 = 0x7Fu;
     constexpr unsigned short kScaleBlockId = 0;
     constexpr unsigned short kScaleThreadId = 0;
+#if BASALT_CUDA_CC < 120
+    // The block-scaled E4M3 multiply is Blackwell's; a caller of this on an older card gets the pack's int8 copies
+    // instead, whose path does not reach here.  Stopping keeps the accumulators from keeping their old values.
+    (void) c0; (void) c1; (void) c2; (void) c3;
+    (void) a0; (void) a1; (void) a2; (void) a3; (void) b0; (void) b1;
+    (void) kUnitScale8; (void) kScaleBlockId; (void) kScaleThreadId;
+    __trap();
+#else
     asm volatile("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X."
                  "m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
                  "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, "
@@ -129,6 +138,7 @@ __device__ __forceinline__ void mma_fp8_e4m3(float& c0, float& c1, float& c2, fl
                  : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(kUnitScale8), "h"(kScaleBlockId),
                    "h"(kScaleThreadId), "r"(kUnitScale8), "h"(kScaleBlockId), "h"(kScaleThreadId));
+#endif
 }
 
 // ---- pipeline -----------------------------------------------------------------------------------------------------
@@ -169,6 +179,17 @@ __device__ __forceinline__ void cp_wait() {
     asm volatile("cp.async.wait_group %0;\n" : : "n"(Groups));
 }
 
+// expect_tx, try_wait.parity and the tensor copy are sm_90 instructions, so below that this pipeline's primitives keep
+// their signatures - the kernels that follow NInfer name them - and stop in their bodies rather than emit PTX the
+// assembler refuses.  The callers' support predicates keep an older card from reaching those kernels.
+#if BASALT_CUDA_CC < 90
+__device__ __forceinline__ void cta_mbarrier_init(std::uint64_t*, std::uint32_t) { __trap(); }
+__device__ __forceinline__ void cta_mbarrier_wait(std::uint64_t*, std::uint32_t) { __trap(); }
+__device__ __forceinline__ void cta_mbarrier_arrive(std::uint64_t*) { __trap(); }
+__device__ __forceinline__ void cta_mbarrier_arrive_expect_tx(std::uint64_t*, std::uint32_t) { __trap(); }
+__device__ __forceinline__ void cta_mbarrier_fence_init() {}
+__device__ __forceinline__ void tma_load_2d(void*, const CUtensorMap*, int, int, std::uint64_t*) { __trap(); }
+#else
 __device__ __forceinline__ void cta_mbarrier_init(std::uint64_t* barrier, std::uint32_t arrivals) {
     asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" : : "r"(smem_addr(barrier)), "r"(arrivals) : "memory");
 }
@@ -212,6 +233,7 @@ __device__ __forceinline__ void tma_load_2d(void* destination, const CUtensorMap
                  : "r"(smem_addr(destination)), "l"(map), "r"(c0), "r"(c1), "r"(smem_addr(barrier))
                  : "memory");
 }
+#endif
 
 // ---- reductions ---------------------------------------------------------------------------------------------------
 
@@ -350,10 +372,19 @@ template <class... KernelArgs, class... CallArgs>
 
 // Every producer CTA must call this at least once or exit. This enables dependent scheduling but does not make
 // producer writes visible to the consumer.
+// Both intrinsics lower to griddepcontrol, which is sm_90 and newer (the same test basalt/kernels/pdl.hpp makes).
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
 __device__ __forceinline__ void trigger_dependents() { cudaTriggerProgrammaticLaunchCompletion(); }
+#else
+__device__ __forceinline__ void trigger_dependents() {}
+#endif
 
 // Call on every consumer control path before its first access to producer-dependent data.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
 __device__ __forceinline__ void wait_for_dependencies() { cudaGridDependencySynchronize(); }
+#else
+__device__ __forceinline__ void wait_for_dependencies() {}
+#endif
 
 // ---- host launch helpers ------------------------------------------------------------------------------------------
 
