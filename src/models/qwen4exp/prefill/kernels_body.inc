@@ -278,10 +278,17 @@ __device__ __forceinline__ void uq_mma(int (&d)[4], const uint32_t (&a)[4], uint
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 __device__ __forceinline__ void uq_mma(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+#if BASALT_CUDA_CC < 89
+    // The FP8 multiply is Ada's and newer; the int8 form above takes every pack this build serves whose rows are not
+    // FP8.  Trapping keeps an F8 kernel from quietly leaving its accumulators at zero.
+    (void) d; (void) a; (void) b0; (void) b1;
+    __trap();
+#else
     asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
                  "{%0,%1,%2,%3};\n"
                  : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#endif
 }
 // F8: E4M3 codes on both sides (gr_silu_q_kernel<true>'s rows, the pack's hc_fp8 rows with their BF16 row scales ws)
 template <bool F8>
@@ -1066,9 +1073,20 @@ void gr_up_mix_q(const float* lo, int8_t* lq, float* ls, const int8_t* wq, const
                  const float* w_norm, float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream) {
     gr_up_mix_q_t<false>(lo, lq, ls, wq, ws, R, rs, w_norm, mixed, mixed16, mixed_h, T, stream);
 }
+// The pack holds its hyper-connection rows as FP8, which this build has no multiply for (uq_mma's FP8 form).  The
+// caller picks the FP8 path from the pack's sections, not from the card, so the refusal has to come from here.
+void no_fp8_rows() {
+#if BASALT_CUDA_CC < 89
+    basalt::log::error("basalt",
+                       "prefill: the pack's hyper-connection rows are FP8, which this build cannot multiply (the FP8 "
+                       "tensor-core multiply needs sm_89 or newer); pack the model with dense_i8 int8 copies instead");
+    std::exit(1);
+#endif
+}
 void gr_up_mix_f8(const float* lo, uint8_t* lq, float* ls, const uint8_t* wq, const uint16_t* ws, const uint16_t* R,
                   const float* rs, const float* w_norm, float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T,
                   void* stream) {
+    no_fp8_rows();
     gr_up_mix_q_t<true>(lo, (int8_t*) lq, ls, (const int8_t*) wq, ws, R, rs, w_norm, mixed, mixed16, mixed_h, T, stream);
 }
 template <bool F8>
@@ -1090,6 +1108,7 @@ void hc_read(uint16_t* R, const uint16_t* bo, float* inj, const float* w_norm, c
 }
 void hc_read_f8(uint16_t* R, const uint16_t* bo, float* inj, const float* w_norm, const uint16_t* w_inj, float eps,
                 float* rs, uint8_t* xq, float* xs, int64_t T, void* stream, const HcCombine* cb) {
+    no_fp8_rows();
     hc_read_t<true>(R, bo, inj, w_norm, w_inj, eps, rs, nullptr, (int8_t*) xq, xs, T, stream, cb);
 }
 void gr_silu(const float* lo, uint16_t* lo16, int64_t T, void* stream, uint16_t* lo16_lo) {
