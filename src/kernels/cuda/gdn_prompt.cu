@@ -7,6 +7,7 @@
 // Adapted from Infernix (Ian Ranson and contributors), src/ops/linear_attention/gated_delta_net/chunked/,
 // Apache-2.0: see THIRD_PARTY_LICENSES.
 #include "basalt/kernels/gdn_prompt.hpp"
+#include "basalt/core/cuda_cc.hpp"   // BASALT_CUDA_CC: which compute capability this build is for
 #include "basalt/prefill/i8_rows.cuh"
 
 #include <cuda_bf16.h>
@@ -293,7 +294,13 @@ __device__ __forceinline__ void mbar_wait(uint64_t* b, unsigned parity) {
     asm volatile("{\n"
                  ".reg .pred done;\n"
                  "wait_%=:\n"
+#if BASALT_CUDA_CC < 90
+                 // try_wait is Hopper's; test_wait makes the same phase-parity test and reports at once, so this spins
+                 // where Blackwell parks the warp.  The pipeline it guards is cp.async, which Ampere has.
+                 "mbarrier.test_wait.parity.shared::cta.b64 done, [%0], %1;\n"
+#else
                  "mbarrier.try_wait.parity.shared::cta.b64 done, [%0], %1;\n"
+#endif
                  "@!done bra wait_%=;\n"
                  "}" ::"r"(smem_addr(b)),
                  "r"(parity)
@@ -488,7 +495,10 @@ __global__ void __launch_bounds__((DV / 8 + 1) * 32) gdn_chunk_kernel(float* __r
             mbar_init(&sm.full[i], 32);   // the producer's cp.async arrivals
             mbar_init(&sm.empty[i], NC);
         }
+#if BASALT_CUDA_CC >= 90
+        // The fence orders the inits against the async proxy; below sm_90 the __syncthreads below is the whole ordering.
         asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+#endif
     }
     __syncthreads();
     if (warp == NC) produce<In, HV, DV>(sm, qkv, qk, ctl, head, vstart, chunks, T, lane);
