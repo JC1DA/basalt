@@ -218,6 +218,20 @@ static_assert(offsetof(HcLaunch, tm) % 64 == 0, "the TMA descriptors must sit on
 
 // ---------------------------------------------------------------- primitives
 __device__ __forceinline__ unsigned smem_u32(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
+// mbarrier and tensor copies are sm_90 and newer, so below that these keep their signatures - the fused read's kernel
+// and the wide int8-row read both name them - and their bodies stop rather than emit PTX the assembler refuses.
+// hc_fused_read_wide and hc_fused_q8_rows_ok keep a caller from reaching them on such a build.
+#if BASALT_CUDA_CC < 120
+__device__ __forceinline__ void mbar_init(uint64_t*, unsigned) { __trap(); }
+__device__ __forceinline__ void mbar_expect_tx(uint64_t*, unsigned) { __trap(); }
+__device__ __forceinline__ void mbar_wait(uint64_t*, unsigned) { __trap(); }
+__device__ __forceinline__ void mbar_arrive(uint64_t*) { __trap(); }
+__device__ __forceinline__ void bulk_g2s(void*, const void*, unsigned, uint64_t*) { __trap(); }
+__device__ __forceinline__ void tma_2d(void*, const CUtensorMap*, int, int, uint64_t*) { __trap(); }
+__device__ __forceinline__ void tma_3d(void*, const CUtensorMap*, int, int, int, uint64_t*) { __trap(); }
+__device__ __forceinline__ void tma_4d(void*, const CUtensorMap*, int, int, int, int, uint64_t*) { __trap(); }
+__device__ __forceinline__ void prefetch_l2(const void*, size_t) {}
+#else
 __device__ __forceinline__ void mbar_init(uint64_t* bar, unsigned count) {
     asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(smem_u32(bar)), "r"(count) : "memory");
     asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
@@ -262,6 +276,7 @@ __device__ __forceinline__ void prefetch_l2(const void* p, size_t bytes) {   // 
         asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(c + o), "r"(sz) : "memory");
     }
 }
+#endif
 // DBG: the bench's phase times (a separate instantiation of the kernel); otherwise no code at all
 template <bool DBG>
 __device__ __forceinline__ void stamp(unsigned long long* dbg, int b, int i, int tid) {
@@ -2054,6 +2069,15 @@ static void hc_fused_read_tile(const HcFusedArgs& a, void* stream, bool chain = 
 
 // A wide window in the int8-row form (HcFusedArgs::i8_down): the stages as kernels over the whole window (hc_wide_*).
 static void hc_fused_read_wide(const HcFusedArgs& a, void* stream) {
+#if BASALT_CUDA_CC < 120
+    // Every stage of the wide read stages its rows by tensor copies and waits on mbarriers (cn_issue, the wide kernels'
+    // barriers), so this build has none of it.  Its callers reach it only past a tile's window, so a wider window is a
+    // stop here rather than a read that leaves the mixed rows unwritten.
+    (void) a; (void) stream;
+    basalt::log::error("basalt", "hc_fused_read: a window wider than one tile needs the tensor-copy wide read, which "
+                                "this build does not compile");
+    std::exit(1);
+#else
     const DevInfo& d = dev_info();
     const cudaStream_t s = (cudaStream_t) stream;
     if (!d.ok || a.T > kHcMaxWindow || !a.R || !a.R_out || !a.w_norm || !a.lo || !a.rs || !a.mixed || !a.xn ||
@@ -2109,6 +2133,7 @@ static void hc_fused_read_wide(const HcFusedArgs& a, void* stream) {
         basalt::log::error("basalt", "hc_fused_read (wide): %s", cudaGetErrorString(e));
         std::exit(1);
     }
+#endif
 }
 
 // A window of more tokens than a tile (MAXT: the tokens' x rows share one CTA's shared memory) runs as one read per tile
