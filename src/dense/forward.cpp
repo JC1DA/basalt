@@ -18,11 +18,13 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/elementwise.hpp"
+#include "basalt/log.hpp"
 
 #include <algorithm>
 #include <atomic>
 #include <initializer_list>
 #include <cstddef>
+#include <cstdlib>
 #include <vector>
 
 namespace basalt::dense {
@@ -391,6 +393,13 @@ void moe_apply(Model& m, const Layer& L, uint16_t* resid, const float* xn, const
             if (shared_ready) cudaStreamWaitEvent(s, shared_ready, 0);
             kernels::moe::combine_f16(resid + (size_t) t0 * H, d.dst_f16, ms.wgt, ms.logits + E, ld, shared + (size_t) t0 * H, n, K, H, s);
         } else {
+            if (!kernels::moe::tile_pipeline_supported()) {
+                // The window's routed experts have no other product here: the grouped path lives with the decode
+                // windows' own kernels, which this loop does not reach.  A build for an older card says so instead of
+                // launching a grid that stops itself.
+                basalt::log::error("basalt", "window FFN: this build has no sm_90 expert tile pipeline");
+                std::exit(1);
+            }
             kernels::moe_plan(ms.idx, n, K, E, L.expert_blobs, ms.ptr, ms.start, ms.n_groups, ms.dst, ms.tok, s);
             const kernels::moe::TilePlan tp{ms.ptr, ms.start, ms.n_groups, ms.dst, ms.tok, n * K};
             kernels::moe::gate_up_tile(ex, tp, x, n, ms.xh, ms.h16, s);

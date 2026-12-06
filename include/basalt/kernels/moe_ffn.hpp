@@ -52,6 +52,10 @@ struct TilePlan {
     const int32_t* tok = nullptr;
     int pairs = 0;
 };
+/// Whether this build runs the pipelined tile kernels at all: they stream both tables with tensor copies and mbarriers,
+/// which are sm_90 instructions, so below that the callers take their grouped path over int8 tensor cores instead.
+bool tile_pipeline_supported();
+
 void gate_up_tile(const Experts& e, const TilePlan& p, const float* x, int rows, uint16_t* xh, uint16_t* h, void* stream);
 void down_tile(const Experts& e, const TilePlan& p, const uint16_t* h, float* y, void* stream);
 

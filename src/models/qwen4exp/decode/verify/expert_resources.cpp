@@ -30,6 +30,7 @@
 namespace basalt::core {
 
 bool Verifier::tile_layer(int64_t l) const {
+    if (!basalt::kernels::moe::tile_pipeline_supported()) return false;   // the window takes its grouped path instead
     if (!ar_on() || g_ == nullptr || g_->dense() || l < 0) return false;
     const auto& lay = basalt::kernels::cpu::expert_layout();
     if (!lay.native || (size_t) l >= lay.fmt.size()) return false;

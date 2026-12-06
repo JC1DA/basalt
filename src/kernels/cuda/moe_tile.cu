@@ -7,6 +7,7 @@
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/expert_rows.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/core/cuda_cc.hpp"
 #include "basalt/log.hpp"
 #include "kernels/cuda/expert_tma.cuh"
 
@@ -115,6 +116,8 @@ void check_shape(const Experts& e, const TilePlan& p, const char* what) {
 }
 
 }  // namespace
+
+bool tile_pipeline_supported() { return BASALT_CUDA_CC >= 90; }
 
 void gate_up_tile(const Experts& e, const TilePlan& p, const float* x, int rows, uint16_t* xh, uint16_t* h, void* stream) {
     if (p.pairs <= 0) return;
