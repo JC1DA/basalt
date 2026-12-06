@@ -104,22 +104,52 @@ __device__ __forceinline__ void mma_s8(int (&c)[4], unsigned a0, unsigned a1, un
                  : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
+// The GEMM here is one warp-specialized tensor-copy pipeline: below sm_90 there are no tensor copies and no mbarrier
+// with transaction counts, so its primitives keep their signatures and stop in their bodies, and launch says so.  It
+// follows the build's compute capability, not `__CUDA_ARCH__`, because the host half of the file builds tensor maps by
+// it too.  The gemv, quantize and split-K finish kernels have no such requirement and stay as they are.
+#if BASALT_CUDA_CC < 90
+#define BASALT_I8_TMA_KERNELS 0
+#else
+#define BASALT_I8_TMA_KERNELS 1
+#endif
+
 __device__ __forceinline__ void mb_init(unsigned long long* b, unsigned n) {
+#if BASALT_I8_TMA_KERNELS
     asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(su(b)), "r"(n) : "memory");
+#else
+    (void) b; (void) n; __trap();
+#endif
 }
 __device__ __forceinline__ void mb_wait(unsigned long long* b, unsigned phase) {
+#if BASALT_I8_TMA_KERNELS
     asm volatile("{\n.reg .pred d;\nw_%=:\nmbarrier.try_wait.parity.shared::cta.b64 d, [%0], %1, %2;\n@d bra e_%=;\nbra w_%=;\ne_%=:\n}\n"
                  ::"r"(su(b)), "r"(phase), "r"(0x989680u) : "memory");
+#else
+    (void) b; (void) phase; __trap();
+#endif
 }
 __device__ __forceinline__ void mb_arrive(unsigned long long* b) {
+#if BASALT_I8_TMA_KERNELS
     asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(su(b)) : "memory");
+#else
+    (void) b; __trap();
+#endif
 }
 __device__ __forceinline__ void mb_expect(unsigned long long* b, unsigned bytes) {
+#if BASALT_I8_TMA_KERNELS
     asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(su(b)), "r"(bytes) : "memory");
+#else
+    (void) b; (void) bytes; __trap();
+#endif
 }
 __device__ __forceinline__ void tma2d(void* dst, const TmaDesc* map, int k, int row, unsigned long long* bar) {
+#if BASALT_I8_TMA_KERNELS
     asm volatile("cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], [%4];"
                  ::"r"(su(dst)), "l"(map), "r"(k), "r"(row), "r"(su(bar)) : "memory");
+#else
+    (void) dst; (void) map; (void) k; (void) row; (void) bar; __trap();
+#endif
 }
 // the TMA 128-byte swizzle of a [rows][128] tile
 __device__ __forceinline__ int sw(int row, int byte) { return row * BK + (byte ^ ((row & 7) << 4)); }
@@ -182,7 +212,9 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ 
             mb_init(full + s, 1);
             mb_init(empty + s, C::WT * C::WR);
         }
+#if BASALT_I8_TMA_KERNELS
         asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+#endif
     }
     __syncthreads();
     if (threadIdx.x < 32) {
@@ -482,6 +514,14 @@ struct StreamK {
 template <class C>
 void launch(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t tokens, Epilogue epi, cudaStream_t stream,
             int splits = 1, int* part = nullptr, StreamK sk = {}, bool persist = false) {
+#if !BASALT_I8_TMA_KERNELS
+    // The caller's other path is gemv_segmented, which reads the planes without tensor copies; a caller that came here
+    // asked for a shape the GEMV tiles cannot hold, so it stops rather than gets an output buffer nobody wrote.
+    (void) seg; (void) nseg; (void) w_cols; (void) act; (void) tokens; (void) epi; (void) stream;
+    (void) splits; (void) part; (void) sk; (void) persist;
+    basalt::log::error("basalt", "i8 gemm: this build has no sm_90 tensor-copy GEMM pipeline");
+    std::exit(1);
+#else
     static std::atomic<bool> raised[64];
     int dev = 0;
     cudaGetDevice(&dev);
@@ -541,6 +581,7 @@ void launch(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64
                                                                        seg[i].ld_dst, (int) epi);
         ck("finish");
     }
+#endif
 }
 
 }  // namespace
