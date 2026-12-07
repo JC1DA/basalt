@@ -22,6 +22,7 @@
 #include <cuda_runtime.h>
 
 #include <cstdio>
+#include <thread>
 #include <cstdlib>
 #include "basalt/log.hpp"
 
@@ -856,6 +857,14 @@ template<int MAXT, int NJ> struct SegK { static constexpr auto f = rec_seg_kerne
 #endif
 template<int MAXT, int NJ> struct SplitK { static constexpr auto f = rec_split_kernel<MAXT, NJ>; };
 
+// A thread that is capturing may not call cudaMalloc, and a stream-ordered allocation here would leave a memory
+// node in every graph that records this decode: a thread that is not capturing maps the buffer instead.
+cudaError_t dec_scratch_map(size_t need, float** out) {
+    cudaError_t e = cudaErrorUnknown;
+    std::thread([&] { e = cudaMalloc((void**) out, need); }).join();
+    return e;
+}
+
 void dec_gdn_rec(const DecRecArgs& a, int n_tok, void* stream) {
     const bool wide_dense = a.n_embd == 5120 && n_tok <= 32;
     if (n_tok < 1 || (n_tok > kDecMaxT && !wide_dense) || !dec_gdn_rec_supported(a.n_embd) || a.h_k <= 0 || a.h_v % a.h_k != 0 ||
@@ -890,7 +899,7 @@ void dec_gdn_rec(const DecRecArgs& a, int n_tok, void* stream) {
             cudaStreamIsCapturing((cudaStream_t) stream, &capt);
             const cudaError_t e = capt == cudaStreamCaptureStatusNone
                                       ? cudaMalloc((void**) &scratch, need)
-                                      : cudaMallocAsync((void**) &scratch, need, (cudaStream_t) stream);
+                                      : dec_scratch_map(need, &scratch);
             if (e != cudaSuccess) {
                 scratch = nullptr; cap = 0;
                 basalt::log::error("basalt", "dec_gdn_rec: no memory for the raw GDN output (%zu bytes): %s", need,
