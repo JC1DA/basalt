@@ -24,8 +24,13 @@ void note_fallback(const char* what, int a, int b) {
 // takes the GDN z and the QSA k/v projections on dense_tc: its batch windows run them faster there.
 void dense_proj(int bit, int type, const void* w, const void* xq, float* y, int n_in, int n_out, int n, void* s) {
     const int mask = kernels::dense_tc_mask() | (n_in == 2048 ? 2 | 32 : 0);
-    if ((mask & bit) && kernels::dense_tc_supported(type, n_in, n_out, w) &&
-        kernels::dense_tc_type_on(type))
+    const bool tc =
+        (mask & bit) && kernels::dense_tc_supported(type, n_in, n_out, w) && kernels::dense_tc_type_on(type);
+    // dense_tc sends int8-row weights to dense_sk's tiles, which stream them without tensor copies, so a build whose
+    // tensor-copy pipeline is out still multiplies them there before it reaches native_mmvq.
+    const bool i8rows =
+        !tc && type == kernels::kNativeI8Row && kernels::dense_sk_supported(n_in, n, n_out, 0, w, nullptr, xq);
+    if (tc || i8rows)
         kernels::dense_tc(type, w, xq, y, n_in, n_out, n, s);
     else {
         if (mask & bit) note_fallback("dense_tc projection on native_mmvq", bit, type);
