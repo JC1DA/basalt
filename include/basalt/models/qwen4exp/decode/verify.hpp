@@ -24,6 +24,7 @@
 #include <functional>
 #include <cstdio>
 
+#include "basalt/core/cuda_cc.hpp"
 #include "basalt/core/expert_source.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
@@ -413,9 +414,14 @@ public:
         df_layers_ = std::move(layers);
         if (df_taps_ev_ == nullptr) (void) cudaEventCreateWithFlags(&df_taps_ev_, cudaEventDisableTiming);
     }
+    /// Whether a captured window reaches its taps before the host hand-off its own run raises: below sm_90 the
+    /// recurrence runs without clusters, and the taps come after that wait.
+    static constexpr bool kTapsBeforeHandoff = BASALT_CUDA_CC >= 90;
     /// A solo window's graph records this once its layers (so its taps) are done (a one-card chain of one stage), else
     /// null: the block drafter's commit of the window's rows may start there, beside the window's head.
-    cudaEvent_t df_taps_event() const { return lb_ == 0 && next_ == nullptr && dm_ == nullptr ? df_taps_ev_ : nullptr; }
+    cudaEvent_t df_taps_event() const {
+        return kTapsBeforeHandoff && lb_ == 0 && next_ == nullptr && dm_ == nullptr ? df_taps_ev_ : nullptr;
+    }
     /// `f` runs on the calling thread of the next solo `run`, right after its graph is launched (once).
     void set_taps_hook(std::function<void()> f) { taps_hook_ = std::move(f); }
     static uint64_t pair_snapshot_bytes(const ModelGeometry& g, const SessionState& ss, int64_t lb, int64_t le);
