@@ -652,7 +652,13 @@ void MID_FN(mid_chain_init)() {
     cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
     cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
     if (!hc_fused_supported() || sms < kMidMinCtas || optin < SMEM_MAX) {
-        basalt::log::warn("basalt", "mid_chain: device not covered (%d SMs, %d B optin smem; need %d, %d): the unfused kernels run", sms, optin, kMidMinCtas, SMEM_MAX);
+        // The SM count and the shared memory pass on an Ampere card; the fused read's own capability gate is what
+        // stops this kernel there, so the line names the check that failed rather than the two that did not.
+        const char* uncovered = !hc_fused_supported() ? "the fused hyper-connection read is unavailable"
+                                : sms < kMidMinCtas   ? "too few SMs"
+                                                      : "too little shared memory per block";
+        basalt::log::warn("basalt", "mid_chain: %s (%d SMs, %d B optin smem; need %d, %d): the unfused kernels run", uncovered, sms,
+                          optin, kMidMinCtas, SMEM_MAX);
         return;
     }
     d.ctas = sms < kMidCtas ? sms : kMidCtas;
