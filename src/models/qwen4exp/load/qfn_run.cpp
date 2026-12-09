@@ -1,6 +1,7 @@
 // The whole start of a Flash-Next engine, in order: its stack frames hold the resources while the server runs.
 #include <cuda_runtime.h>
 
+#include "basalt/program/flag_rules.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/core/cuda_cc.hpp"
 #include "basalt/core/device.hpp"
@@ -68,15 +69,29 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         if (dense_pack && !srcs.experts.empty())
             return fatal_start_error(o.model + " is a dense model (no expert_count) and has an experts section");
         const bool has_mtp = !srcs.mtp_dense.empty() && !srcs.mtp_dense_index.empty() && !srcs.mtp_experts.empty();
-        // the pack's block drafter on one card (its taps are read on the card that runs the whole stack), the MTP with
-        // several cards or when --drafter mtp asks for it; --drafter dflash2 also takes the block drafter beside a peer
+        // the DMTP drafter: the MTP proposes T1 and the pack's dmtp section drafts T2..T7 behind it; it takes precedence
+        // over the plain block drafter's auto-pick (the taps are read on the card that runs the whole stack, so no split)
+        const bool has_dmtp = !srcs.dmtp.empty();
         const bool one_card = o.gpus.mode == basalt::program::GpuMode::One;
-        const bool block = !srcs.dflash2.empty() && o.gpus.mode != basalt::program::GpuMode::Split &&
+        const bool dmtp_on = has_dmtp && has_mtp && o.gpus.mode != basalt::program::GpuMode::Split &&
+                             (o.drafter == "dmtp" || (o.drafter.empty() && one_card));
+        // the pack's plain block drafter on one card (its taps are read on the card that runs the whole stack), the MTP with
+        // several cards or when --drafter mtp asks for it; --drafter dflash2 also takes the block drafter beside a peer
+        const bool block = !dmtp_on && !srcs.dflash2.empty() && o.gpus.mode != basalt::program::GpuMode::Split &&
                            (o.drafter == "dflash2" || (o.drafter.empty() && (one_card || !has_mtp)));
         if (o.drafter == "dflash2" && !block)
             return fatal_start_error(o.model + (srcs.dflash2.empty() ? " has no dflash2 section" : ": --drafter dflash2 runs without a layer split"));
+        if (o.drafter == "dmtp") {
+            if (!has_dmtp) return fatal_start_error(o.model + " has no dmtp section");
+            if (!has_mtp) return fatal_start_error(o.model + " has no MTP drafter: the dmtp drafter needs it for its first token");
+            if (o.gpus.mode == basalt::program::GpuMode::Split) return fatal_start_error("--drafter dmtp runs without a layer split");
+        }
         if (o.drafter == "mtp" && !has_mtp) return fatal_start_error(o.model + " has no MTP drafter");
-        if (block) o.dflash2 = o.model;
+        if (dmtp_on) {
+            o.dmtp = o.model;
+            o.mtp = o.model;   // the DMTP round runs the MTP for T1 beside the block
+        }
+        else if (block) o.dflash2 = o.model;
         else if (has_mtp) o.mtp = o.model;
         // the expert profile: the one --expert-profile names, else the engine's for this model when it has one
         uint64_t prof_bytes = 0;
@@ -185,8 +200,9 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
                      o.prompt_cache == 0 ? "--prompt-cache 0" : "--conversation-cache-slots 0");
     // Layer split (gpu-mode split): the later stages run layers [K_i, K_i+1) on the cards after the main one, cut by the shared
     // driver (LayerSplit, model::SplitHooks) once the weights are sized (layer_plan), which also gives their devices.  KV
-    // streaming and images (the server's GPU encoder) run across a split, also with parking and slots.  Across GPUs, not supported: lending cache slots to the prompt path (each stage's prompt
-    // path has its own buffers).  Parking saves every stage (SavedConversation::stage_images).
+    // streaming and images run across a split, also with parking and slots: the in-engine encoder (--vision) lends the
+    // main card's cache slots and gives them back before a window reads.  Parking saves every stage
+    // (SavedConversation::stage_images).
     std::vector<int64_t> split_at;
     std::vector<int> split_devs;
     LayerSplit split;
@@ -218,6 +234,12 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     // the same sessions (a window's buffers on each card) and, on the first card, the snapshot a rolled-back guess needs
     const bool pipe_want = multi_gpu && o.gpus.cards.size() == 2 && !o.mtp.empty() && o.serve && o.batch <= 0;
     constexpr int kPairMib0 = 280, kPairMibLater = 160;
+    {   // the unset value is the option's default spare
+        const basalt::program::VramReserve reserve = basalt::program::resolve_vram_reserve(o.vram_reserve_given, o.vram_reserve_mib,
+                                                                                         o.vram_reserve_mib, vram_floor_mib());
+        basalt::program::log_vram_reserve("basalt generate", reserve);
+        o.vram_reserve_mib = reserve.mib;
+    }
     if (pipe_want) o.vram_reserve_mib += kPairMib0;
     if (const auto code = cli::resolve_model_options(o, multi_gpu)) return *code;
     if (o.serve) basalt::platform::watch_resident_ram(o.resident_cpu_experts, 0);
@@ -254,7 +276,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         }
     }
     basalt::kernels::RopeScaling rope_cfg;
-    if (const auto code = cli::validate_generation_options(o, multi_gpu, vram_floor_mib())) return *code;
+    if (const auto code = cli::validate_generation_options(o, multi_gpu)) return *code;
 
     // **BEFORE ANYTHING ELSE.**  The CPU expert kernel is AVX-512 (VNNI + VBMI), so on a CPU without those features it
     // does not fail - it executes an illegal instruction at some unpredictable token.  Refusing at second zero is the
@@ -322,10 +344,17 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
                               basalt::ggml_type_name((uint32_t) f.d_type));
                 return fatal_start_error(msg);
             }
+            if ((o.peer_device >= 1 || split_mode) && f.gu_type == 46) {   // the tiles and the prompt products are CUDA0's
+                char msg[224];
+                std::snprintf(msg, sizeof msg, "layer %lld's experts are MXFP8: they run on one GPU only (not with peer or "
+                                               "split)", (long long) l);
+                return fatal_start_error(msg);
+            }
             // Q6_K experts run on the fast kernels only (decode-once grouped / device-planned tail, MMQ prefill, CPU
             // dot): a pair or shape outside them is refused rather than routed to a general path.
             if ((f.gu_type == 14 || f.d_type == 14) &&
-                (!basalt::kernels::dec_moe_formats_ok(f.gu_type, f.d_type, f.n_embd, f.n_ff, f.up_type) ||
+                (!basalt::kernels::dec_moe_formats_ok(f.gu_type, f.d_type, f.n_embd, f.n_ff, f.up_type,
+                                                      o.peer_device >= 1 || split_mode) ||
                  !basalt::prefill::mmq::fits(f.gu_type, 2 * f.n_ff) || !basalt::prefill::mmq::fits(f.d_type, f.n_embd))) {
                 char msg[224];
                 std::snprintf(msg, sizeof msg, "layer %lld's experts are %s/%s: Q6_K experts have fast kernels only "
@@ -344,15 +373,20 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
                 ++e;
             // a layer whose up rows have their own type shows both: gate+up/down
             const bool mixed = f.up_type != f.gu_type;
+            // MXFP8 at 2048 x 512: the tensor-core tiles on the GPU in every window, the FP8 block-scaled products in
+            // the prompt path
+            const bool mx8 = f.gu_type == 46 && f.up_type == 46 && f.d_type == 46 && f.n_embd == 2048 && f.n_ff == 512;
+            const bool tail = basalt::kernels::dec_moe_layer_ok(f, o.peer_device >= 1 || split_mode);
             basalt::log::info("basalt generate", "experts %s%s%s/%s, layers %lld-%lld: decode %s, prefill %s, CPU tier dot",
                          basalt::ggml_type_name((uint32_t) f.gu_type), mixed ? "+" : "",
                          mixed ? basalt::ggml_type_name((uint32_t) f.up_type) : "",
                          basalt::ggml_type_name((uint32_t) f.d_type), (long long) l, (long long) e,
-                         basalt::kernels::dec_moe_layer_ok(f, o.peer_device >= 1 || split_mode)
-                             ? "device-planned tail + grouped kernels" : "grouped kernels",
-                         basalt::prefill::mmq::fits(f.gu_type, 2 * f.n_ff) && basalt::prefill::mmq::fits(f.up_type, 2 * f.n_ff) &&
-                                 basalt::prefill::mmq::fits(f.d_type, f.n_embd)
-                             ? "MMQ" : "dequant GEMM");
+                         mx8 ? (tail ? "device-planned tail + tensor-core tiles" : "tensor-core tiles")
+                             : tail ? "device-planned tail + grouped kernels" : "grouped kernels",
+                         mx8 ? "MXFP8 tensor cores"
+                             : basalt::prefill::mmq::fits(f.gu_type, 2 * f.n_ff) && basalt::prefill::mmq::fits(f.up_type, 2 * f.n_ff) &&
+                                       basalt::prefill::mmq::fits(f.d_type, f.n_embd)
+                                   ? "MMQ" : "dequant GEMM");
             l = e + 1;
         }
     }
@@ -378,6 +412,22 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             o.pcie_frac = base;
             basalt::log::warn("basalt generate", "PCIe probe failed -> pcie_frac default %.2f", base);
         }
+    }
+    // a server on one card: the adaptive round's swaps follow the probed link (their copies share it with the windows)
+    if (o.serve && !o.adapt_swaps_given && !(o.peer_device >= 1 || split_mode) && main_link_gbps > 0.0) {
+        const int swaps = adapt_swaps_for_gbps(main_link_gbps, o.adapt_swaps, 8);
+        if (swaps != o.adapt_swaps)
+            basalt::log::info("basalt generate", "adaptive tier: at most %d swaps a round (%.1f GB/s link)", swaps, main_link_gbps);
+        o.adapt_swaps = swaps;
+    }
+    // one card: the chunk size from which every expert streams follows the probed link (a second card keeps its own)
+    if (!(o.peer_device >= 1 || split_mode) && main_link_gbps > 0.0) {
+        const int64_t sam = stream_all_min_for_gbps(main_link_gbps, basalt::prefill::Prefill::kStreamAllMinDefault,
+                                                    basalt::prefill::Prefill::kStreamAllMinCap);
+        basalt::prefill::Prefill::set_stream_all_min(sam);
+        if (sam != basalt::prefill::Prefill::kStreamAllMinDefault)
+            basalt::log::info("basalt generate", "prompt chunks stream every expert from %lld tokens on (%.1f GB/s link)",
+                              (long long) sam, main_link_gbps);
     }
     if (!dense_pack && basalt::platform::kX86 && !basalt::kernels::cpu::cpu_avx512_ok())
         basalt::log::warn("basalt generate", "this CPU has no AVX-512: the expert kernels run on %s "

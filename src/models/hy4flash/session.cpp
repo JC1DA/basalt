@@ -24,6 +24,7 @@
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/elementwise.hpp"
+#include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/mhc.hpp"
@@ -34,6 +35,7 @@
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/prefill/cpu_split.hpp"
 #include "basalt/program/expert_spill.hpp"
+#include "basalt/prefill/moe_fp4.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/batch_driver.hpp"
@@ -76,13 +78,14 @@ constexpr int kStageExperts = 16;              // experts of one prompt launch (
 constexpr int kZeroCopyRows = 6144;            // row cap per zero-copy launch so xq1_/xq2_ (~11 MB) stay L2-resident across MMQ tiles
 constexpr int kMmqTile = 128;                  // the widest column tile of an MMQ product
 constexpr int kLaunchRows = 32768;              // most (row, expert) pairs of one prompt launch
+constexpr int kFp4MinRows = 256;                // shortest prompt chunk routed to 2-term FP4 MoE
 constexpr int kSwaStep = 256;                  // a ring's rows written, then read, at a time: a prompt step's in pieces (the rings' room)
 constexpr int kRawRing = kSwaStep + 16;        // the indexer's rows of the last positions (a multiple of the pool size)
 constexpr uint64_t kModuleRoom = 4ull << 27;   // kernel modules + graphs still to load when the tier opens (512 MiB)
 constexpr uint64_t kPromptRoom = 5ull << 29;   // the prompt path's workspaces beside the homes
 constexpr int kMaxUsed = 16;                   // routed experts of a row at most (checked at the session's start)
 constexpr int kSoloK = kMaxWindow * kMaxUsed;  // entries of a session's own decode window (its rows times their experts)
-constexpr int kLookupK = kBatchRows * kMaxUsed;   // entries of a batch window
+constexpr int kLookupK = kBatchRows * kMaxUsed;   // entries of the widest batch window
 constexpr int kTypeNvfp4 = 40;                 // ggml's NVFP4: blobs end in the FP32 scales {s_gate, s_up, s_down, 0}
 
 // One group's GPU plan for the grouped expert kernel, uploaded with a single copy: `G` experts at most over `N` entries.
@@ -126,6 +129,12 @@ struct Bufs {
     int32_t *hid_pin = nullptr;
     int32_t *h_tok[2] = {nullptr, nullptr}, *h_bnd[2] = {nullptr, nullptr}, *h_map[2] = {nullptr, nullptr};
     const void **h_w_gu[2] = {nullptr, nullptr}, **h_w_dn[2] = {nullptr, nullptr};
+    size_t gu_bytes = 0, h_bytes = 0, pair_rows_bytes = 0;
+    int32_t *fp4_bounds = nullptr, *fp4_tile_off = nullptr, *fp4_blk_off = nullptr;
+    int32_t *fp4_tok = nullptr, *fp4_dst = nullptr, *fp4_exp = nullptr;
+    void* fp4_sort_scr = nullptr;
+    float *fp4_gsx = nullptr, *fp4_gsh = nullptr;
+    unsigned long long *fp4_blobs[2] = {nullptr, nullptr}, *h_fp4_blobs[2] = {nullptr, nullptr};
     void release() {
         for (void* p : dev) cudaFree(p);
         for (void* p : host) cudaFreeHost(p);
@@ -392,10 +401,11 @@ public:
         sc.attw = alloc(attw, ok);
         if (ok) cudaMemset(sc.attw, 0, attw);
         sc.q8 = alloc(std::max<size_t>(bk::native_q8_1_bytes(16384, kMaxWindow), 1 << 16), ok);
-        sc.xq_n = alloc(bk::native_q8_1_bytes(g_.n_embd, kBatchRows), ok);
-        sc.ex_xq = alloc(bk::native_q8_1_bytes(g_.n_latent, kBatchRows), ok);
-        sc.ex_scr = alloc(bk::native_expert_scratch_bytes(kLookupK, g_.n_ff_exp), ok);
-        sc.ex_rows = f((int64_t) kLookupK * g_.n_latent);
+        const int rows = m_.batch_rows();
+        sc.xq_n = alloc(bk::native_q8_1_bytes(g_.n_embd, rows), ok);
+        sc.ex_xq = alloc(bk::native_q8_1_bytes(g_.n_latent, rows), ok);
+        sc.ex_scr = alloc(bk::native_expert_scratch_bytes(rows * kMaxUsed, g_.n_ff_exp), ok);
+        sc.ex_rows = f((int64_t) rows * kMaxUsed * g_.n_latent);
         sc.ex_plan = alloc(sizeof(WidePut), ok);
         sc.ex_plan2 = alloc(sizeof(WidePlan), ok);
         // the doorbell: the router's ids reach the host through mapped memory behind a sequence word; the weighted sum waits
@@ -550,9 +560,39 @@ public:
         // gate/up products of the dense layer (A rows of n_ff), of the shared expert (R rows of the expert width) and of a prompt
         // launch (up to kLaunchRows, never more than R * n_used pairs in this chunk); the SwiGLU outputs likewise
         const int64_t launch_rows = std::min<int64_t>(kLaunchRows, (int64_t) R * g_.n_used);
-        const int64_t gu_n = std::max<int64_t>({2 * (int64_t) A * g_.n_ff, 2 * (int64_t) R * g_.n_ff_exp, 2 * launch_rows * g_.n_ff_exp});
+        int64_t gu_n = std::max<int64_t>({2 * (int64_t) A * g_.n_ff, 2 * (int64_t) R * g_.n_ff_exp, 2 * launch_rows * g_.n_ff_exp});
         const int64_t h_n = std::max<int64_t>({(int64_t) A * g_.n_ff, (int64_t) R * g_.n_ff_exp, launch_rows * g_.n_ff_exp});
+        const bool fp4_geom = R >= kFp4MinRows && g_.n_expert <= 512 &&
+                              (g_.n_latent == 1536 || g_.n_latent == 2048 || g_.n_latent == 2304 || g_.n_latent == 2816) &&
+                              (g_.n_ff_exp == 512 || g_.n_ff_exp == 1152 || g_.n_ff_exp == 1536) &&
+                              (g_.n_latent % 256) == 0 && ((2 * g_.n_ff_exp) % 256) == 0;
+        const size_t pair_rows_b = (size_t) R * g_.n_used * g_.n_latent * 4;
+        if (fp4_geom) {
+            const int64_t np = (int64_t) R * g_.n_used;
+            const size_t out_b = ((size_t) np * std::max(g_.n_ff_exp, g_.n_latent) * 2 + 255) & ~(size_t) 255;
+            const size_t a4h_b = (basalt::prefill::fp4::a4_bytes(np, 2 * g_.n_ff_exp, g_.n_expert) + 255) & ~(size_t) 255;
+            if (out_b + a4h_b > pair_rows_b) gu_n = std::max<int64_t>(gu_n, (int64_t) ((a4h_b + 3) / 4));
+        }
         b.gu = f(gu_n); b.h = f(h_n);
+        b.gu_bytes = (size_t) gu_n * 4;
+        b.h_bytes = (size_t) h_n * 4;
+        b.pair_rows_bytes = pair_rows_b;
+        if (fp4_geom) {
+            const int64_t np = (int64_t) R * g_.n_used;
+            b.fp4_bounds = (int32_t*) f(g_.n_expert + 1);
+            b.fp4_tile_off = (int32_t*) f(g_.n_expert + 1);
+            b.fp4_blk_off = (int32_t*) f(g_.n_expert + 1);
+            b.fp4_tok = (int32_t*) f(np);
+            b.fp4_dst = (int32_t*) f(np);
+            b.fp4_exp = (int32_t*) f(np);
+            b.fp4_gsx = f(R);
+            b.fp4_gsh = f((int64_t) basalt::prefill::fp4::scale_count(np, g_.n_expert));
+            b.fp4_sort_scr = f((int64_t) ((bk::moe_sort_scratch((int) np, g_.n_expert) + 3) / 4));
+            for (int i = 0; i < 2; ++i) {
+                b.fp4_blobs[i] = (unsigned long long*) f((int64_t) g_.n_expert * (int64_t) (sizeof(unsigned long long) / 4));
+                b.h_fp4_blobs[i] = (unsigned long long*) pin((int64_t) g_.n_expert * (int64_t) (sizeof(unsigned long long) / 4));
+            }
+        }
         b.rlog = f((int64_t) R * g_.n_expert); b.rw = f((int64_t) R * 16); b.ids = (int32_t*) f((int64_t) R * 16);
         b.xlat = f((int64_t) R * g_.n_latent); b.lat_out = f((int64_t) R * g_.n_latent); b.moe_out = b.xn; b.sh = b.cur;
         const int64_t eraw_row = m_.pack().engram.present ? (int64_t) m_.pack().engram.n_cols() * m_.pack().engram.row_values : 0;
@@ -647,6 +687,14 @@ public:
         for (int i = 0; i < 2; ++i) {
             h_tok_[i] = b.h_tok[i]; h_bnd_[i] = b.h_bnd[i]; h_map_[i] = b.h_map[i];
             h_w_gu_[i] = b.h_w_gu[i]; h_w_dn_[i] = b.h_w_dn[i];
+        }
+        gu_bytes_ = b.gu_bytes; h_bytes_ = b.h_bytes; pair_rows_bytes_ = b.pair_rows_bytes;
+        fp4_bounds_ = b.fp4_bounds; fp4_tile_off_ = b.fp4_tile_off; fp4_blk_off_ = b.fp4_blk_off;
+        fp4_tok_ = b.fp4_tok; fp4_dst_ = b.fp4_dst; fp4_exp_ = b.fp4_exp;
+        fp4_sort_scr_ = b.fp4_sort_scr; fp4_gsx_ = b.fp4_gsx; fp4_gsh_ = b.fp4_gsh;
+        for (int i = 0; i < 2; ++i) {
+            fp4_blobs_[i] = b.fp4_blobs[i];
+            h_fp4_blobs_[i] = b.h_fp4_blobs[i];
         }
         xq_n_type_ = -1;
         h_eraw_ = b.h_eraw; h_e_ = b.h_e; h_evalid_ = b.h_evalid;
@@ -794,7 +842,7 @@ public:
         for (int c = 0; c < 2; ++c) {
             set_card(c);
             size_t free_b = 0, total_b = 0;
-            if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) avail[c] += free_b;
+            if (basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess) avail[c] += free_b;
             if (tier_)
                 for (const auto& sc : tier_->slots_by_card()) avail[c] += (uint64_t) sc.bytes;
         }
@@ -951,7 +999,7 @@ public:
     // rest over every row. The host places the experts between the layers' graphs, so the forward runs directly every window
     // (batch_captured false) and replays the card's graphs by row bucket. A window of more rows than a session's own runs on
     // the card's wide buffers, its experts asked of the tier once for all its rows.
-    int batch_rows() const override { return kBatchRows; }
+    int batch_rows() const override { return m_.batch_rows(); }
     bool split_pipeline_draft_on_stage1() const override { return true; }
 
 protected:
@@ -1717,15 +1765,17 @@ public:
         return {};
     }
 
-    // a draw of one row again, with the tokens the mask bans
-    model::Result resample_row(int row, const float* bias, int32_t& token) override {
+    // a draw of one row again, with optional allow mask and/or bias override
+    model::Result resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) override {
         const core::OnDevice on(m_.device());
         std::string e;
         if (row < 0 || row >= last_rows_) return {model::Status::Error, "hy4flash: the row is not in the last window"};
         ToCard head(*this, m_.head_card());
-        if (!device_bias(d_mask_, bias, e)) return {model::Status::Error, "hy4flash: " + e};
+        if (allow_mask && !device_mask(d_mask_, allow_mask, e)) return {model::Status::Error, "hy4flash: " + e};
+        if (bias && !device_bias(d_resample_bias_, bias, e)) return {model::Status::Error, "hy4flash: " + e};
         bk::SamplerParams sp = sampling_;
-        sp.logit_bias = d_mask_;
+        sp.logit_bias = bias ? d_resample_bias_ : (bias_on_ ? d_bias_ : nullptr);
+        sp.allow_mask = allow_mask ? d_mask_ : nullptr;
         sp.counter += (uint64_t) row;
         if (!sp.greedy && sp.temperature > 0.f &&
             bk::sampler_list_len(sp.top_k, g_.n_vocab) > bk::kSamplerNarrowMax &&
@@ -1986,14 +2036,15 @@ private:
     bool make_wide(int card, std::string& err) {
         Scratch& sc = *sc_;
         const int64_t E = g_.n_embd;
+        const int B = m_.batch_rows();
         bool lent = false;
         for (int attempt = 0;; ++attempt) {
             std::string e;
-            bool ok = make_bufs(sc.wide, kBatchRows, e);
+            bool ok = make_bufs(sc.wide, B, e);
             if (ok && card == m_.head_card()) {
                 void *f = nullptr, *lg = nullptr;
-                ok = cudaMalloc(&f, (size_t) kBatchRows * E * 4) == cudaSuccess &&
-                     cudaMalloc(&lg, (size_t) kBatchRows * g_.n_vocab * 4) == cudaSuccess;
+                ok = cudaMalloc(&f, (size_t) B * E * 4) == cudaSuccess &&
+                     cudaMalloc(&lg, (size_t) B * g_.n_vocab * 4) == cudaSuccess;
                 if (f) sc.wide.dev.push_back(f);
                 if (lg) sc.wide.dev.push_back(lg);
                 sc.wide_fin = (float*) f;
@@ -2006,10 +2057,10 @@ private:
             }
             if (ok) {
                 // the rows past a window's own run the graphs' row-wise kernels: they start as zeros, never as stray bits
-                cudaMemset(sc.wide.X, 0, (size_t) kBatchRows * 4 * E * 4);
-                cudaMemset(sc.wide.Xn, 0, (size_t) kBatchRows * 4 * E * 4);
-                cudaMemset(sc.wide.lat_out, 0, (size_t) kBatchRows * g_.n_latent * 4);
-                cudaMemset(sc.wide.olat, 0, (size_t) kBatchRows * max_heads_ * g_.kv_lora * 4);
+                cudaMemset(sc.wide.X, 0, (size_t) B * 4 * E * 4);
+                cudaMemset(sc.wide.Xn, 0, (size_t) B * 4 * E * 4);
+                cudaMemset(sc.wide.lat_out, 0, (size_t) B * g_.n_latent * 4);
+                cudaMemset(sc.wide.olat, 0, (size_t) B * max_heads_ * g_.kv_lora * 4);
                 cudaDeviceSynchronize();
                 if (lent && tier_) {
                     std::string r;
@@ -2286,7 +2337,7 @@ private:
         each_seg(pos0, R, [&](const Seg& sg) { idx_rope_heads(iq_ + (size_t) sg.row0 * a.heads * D, a, (int) sg.pos0, sg.rows, stream_); });
         f32_gemm_rows(xn_, F(l, "indexer.proj.weight"), a.heads, E, 1.0f / std::sqrt((float) (D * a.heads)), R, iw_, stream_);
         // each segment's rows that select over its own pooled keys, kIdxRows at a time
-        const int stride = (int) (m_.context() / P + 1);
+        const int max_stride = (int) (m_.context() / P + 1);
         each_seg(pos0, R, [&](const Seg& sg) {
             for (int t0 = sg.row0; t0 < sg.row0 + sg.rows; t0 += kIdxRows) {
                 const int n = std::min(kIdxRows, sg.row0 + sg.rows - t0);
@@ -2300,9 +2351,10 @@ private:
                     max_pool = std::max(max_pool, pools);
                 }
                 if (max_pool <= keep) continue;
+                const int row_stride = std::min(max_stride, (max_pool + 3) & ~3);   // rows packed to this step's pools
                 put_i32(iidx_meta_, meta, (size_t) n * 3);
-                idx_scores_rows(iq_ + (size_t) t0 * a.heads * D, iw_ + (size_t) t0 * a.heads, sg.s->ipool_[(size_t) l], iidx_meta_, max_pool, n, a, iscore_, stride, stream_);
-                idx_select_rows(iscore_, stride, iidx_meta_, n, keep, P, icells_ + (size_t) t0 * cells_stride_, cells_stride_, stream_);
+                idx_scores_rows(iq_ + (size_t) t0 * a.heads * D, iw_ + (size_t) t0 * a.heads, sg.s->ipool_[(size_t) l], iidx_meta_, max_pool, n, a, iscore_, row_stride, stream_);
+                idx_select_rows(iscore_, row_stride, iidx_meta_, n, keep, P, icells_ + (size_t) t0 * cells_stride_, cells_stride_, stream_);
             }
         });
     }
@@ -2423,7 +2475,7 @@ private:
             ring_ = nullptr;
             if (!allow_shrink) return false;
             size_t free_b = 0, total_b = 0;
-            if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return false;
+            if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) return false;
             const uint64_t floor = (tier_ ? tier_->free_floor() : 0) + (64ull << 20);
             if (free_b <= floor + past || stride_ == 0) return false;
             int fit = (int) ((free_b - floor - past) / (2 * stride_));
@@ -3216,13 +3268,14 @@ private:
         Hy4Model::SharedTier& shared = m_.shared_tier(card);
         constexpr unsigned kMapped = cudaHostAllocPortable | cudaHostAllocMapped;
         if (!shared.tier) {
-            if ((!shared.h_x && cudaHostAlloc((void**) &shared.h_x, (size_t) kBatchRows * g_.n_latent * 4, kMapped) != cudaSuccess) ||
-                (!shared.h_rows && cudaHostAlloc((void**) &shared.h_rows, (size_t) kLookupK * g_.n_latent * 4, kMapped) != cudaSuccess)) {
+            const int rows = m_.batch_rows();
+            if ((!shared.h_x && cudaHostAlloc((void**) &shared.h_x, (size_t) rows * g_.n_latent * 4, kMapped) != cudaSuccess) ||
+                (!shared.h_rows && cudaHostAlloc((void**) &shared.h_rows, (size_t) rows * kMaxUsed * g_.n_latent * 4, kMapped) != cudaSuccess)) {
                 cudaGetLastError();
                 err = "cannot allocate the pinned expert staging";
                 return false;
             }
-            core::PeerExperts::set_capacity((int64_t) kBatchRows * g_.n_used);   // a batch window's entries on a second card
+            core::PeerExperts::set_capacity((int64_t) rows * g_.n_used);   // a batch window's entries on a second card
             auto t = std::make_shared<core::ExpertTier>(m_.tier_spec(card));
             core::ExpertTier::Reserve r;
             r.copies = kModuleRoom;
@@ -3310,7 +3363,8 @@ private:
             for (int g0 = 0; g0 < R; g0 += kMaxWindow)
                 bk::route_tail_skip(ids_ + (size_t) g0 * K, rw_ + (size_t) g0 * K, ra.held, std::min(kMaxWindow, R - g0) * K, K,
                                     lossy_->route_tail_skip(), g_.n_expert, lossy_->route_counts(), stream_);
-        if (prompt && hid_pin_) {   // overlap router ids D2H on high-priority ids_st_ with routed_down + quantize(xlat_) + shared expert
+        const bool fp4_head_skip = prompt && fp4_all_main(l, R);
+        if (prompt && hid_pin_ && !fp4_head_skip) {   // overlap router ids D2H on high-priority ids_st_ with routed_down + quantize(xlat_) + shared expert
             cudaEventRecord(ids_ev_, stream_);
             cudaStreamWaitEvent(ids_st_, ids_ev_, 0);
             cudaMemcpyAsync(hid_pin_, ids_, (size_t) R * K * 4, cudaMemcpyDeviceToHost, ids_st_);
@@ -3346,7 +3400,7 @@ private:
                 gemm_n(wsu, su, g_.n_ff_exp, R);
             }
         }
-        if (prompt && xq_lat_) {
+        if (prompt && xq_lat_ && !fp4_head_skip) {
             const ExpertLayer& el = m_.pack().experts[(size_t) l];
             mmq::quantize(xlat_, nullptr, xq_lat_, el.gu_type, L, L, R, stream_);
         }
@@ -3488,7 +3542,7 @@ private:
         }
         const int Rb = bucket(R);   // the graphs' rows; the cells, the attention and the experts take the window's own
         float *xa = X_, *xb = Xn_;
-        if (!replay_in(sc_->gbx, kBatchRows, l, Rb, 0, [&] {
+        if (!replay_in(sc_->gbx, m_.batch_rows(), l, Rb, 0, [&] {
                 bk::hc_mixes_plain(xa, F(l, "hc_attn_fn.weight"), F(l, "hc_attn_scale.weight"), F(l, "hc_attn_base.weight"), Rb, 8, hc, hcws_, coef_, stream_);
                 bk::hc_pre_rms_norm(xa, coef_, bk::kHcCoef, F(l, "attn_norm.weight"), Rb, E, g_.rms_eps, cur_, xn_, stream_);
                 std::string e;
@@ -3497,7 +3551,7 @@ private:
             return false;
         if (!attention_step(l, pos0, R, 0, err, kCells | kAttend)) return false;
         const uint32_t seq0 = sc_->seq_want;
-        if (!replay_in(sc_->gbx, kBatchRows, l, Rb, 1, [&] {
+        if (!replay_in(sc_->gbx, m_.batch_rows(), l, Rb, 1, [&] {
                 std::string e;
                 attention_step(l, pos0, Rb, 0, e, kOutput | kTail | kRaw);
                 add_norm_hc_post(attn_raw_, nullptr, F(l, "post_attention_norm.weight"), g_.rms_eps, xa, coef_, bk::kHcCoef, Rb, E, xb, stream_);
@@ -3511,13 +3565,109 @@ private:
         if (!moe_group(l, tl, lay, 0, R, err)) return false;
         xa = X_;
         xb = Xn_;
-        if (!replay_in(sc_->gbx, kBatchRows, l, Rb, 2, [&] {
+        if (!replay_in(sc_->gbx, m_.batch_rows(), l, Rb, 2, [&] {
                 gemm(T(l, "ffn_routed_up.weight"), lat_out_, moe_out_, g_.n_latent, g_.n_embd, Rb);
                 add_norm_hc_post(moe_out_, sh_, F(l, "post_ffw_norm.weight"), g_.rms_eps, xa, coef_, bk::kHcCoef, Rb, E, xb, stream_);
             }, err))
             return false;
         std::swap(X_, Xn_);
         return true;
+    }
+
+    // Whether layer `l` can run its prompt routed experts on the GPU-grouped 2-term W4A8 FP4 tensor-core kernels.
+    bool fp4_bufs_fit(int R) const {
+        namespace fp4 = basalt::prefill::fp4;
+        const int64_t np = (int64_t) R * g_.n_used;
+        const size_t out_b = ((size_t) np * std::max(g_.n_ff_exp, g_.n_latent) * 2 + 255) & ~(size_t) 255;
+        const size_t a4h_b = (fp4::a4_bytes(np, 2 * g_.n_ff_exp, g_.n_expert) + 255) & ~(size_t) 255;
+        const size_t a4x_b = (2 * fp4::token_bytes(R, g_.n_latent) + 255) & ~(size_t) 255;
+        if (a4x_b > h_bytes_) return false;
+        return out_b + a4h_b <= pair_rows_bytes_ || (out_b <= pair_rows_bytes_ && a4h_b <= gu_bytes_);
+    }
+    bool layer_fp4_prompt(int l, int R) const {
+        if (R < kFp4MinRows || !fp4_bounds_ || !fp4_blobs_[0] || !h_fp4_blobs_[0] || !tier_ || g_.n_expert > 512) return false;
+        const int tl = l - tier_lo_c_;
+        if (tier_->share_for(tl)) return false;
+        const ExpertLayer& el = m_.pack().experts[(size_t) l];
+        if (el.gu_type != kTypeNvfp4 || el.d_type != kTypeNvfp4) return false;
+        return fp4_bufs_fit(R);
+    }
+    bool fp4_all_main(int l, int R) const {
+        if (!layer_fp4_prompt(l, R) || !tier_->all_on_main()) return false;
+        const int tl = l - tier_lo_c_;
+        for (int e = 0; e < g_.n_expert; ++e)
+            if (!tier_->locate(tl, e).dev) return false;
+        return true;
+    }
+
+    // GPU-grouped 2-term W4A8 FP4 routed experts (all NE experts in one launch, zero host sync on router ids).
+    void moe_prompt_fp4(int l, int tl, int R, const kernels::NativeExpertLayout& lay, const uint8_t* const* ptrs, bool ringed) {
+        namespace fp4 = basalt::prefill::fp4;
+        const int K = g_.n_used, L = g_.n_latent, F = g_.n_ff_exp, NE = g_.n_expert;
+        const ExpertLayer& el = m_.pack().experts[(size_t) l];
+        cudaStream_t st = stream_;
+        const int slot = tl & 1;
+        const double t1 = now_ms();
+        cudaEventSynchronize(h_done_[slot]);
+        for (int e = 0; e < NE; ++e) h_fp4_blobs_[slot][e] = (unsigned long long) (uintptr_t) ptrs[e];
+        if (ringed) cudaStreamWaitEvent(st, ring_copied_[slot], 0);
+        cudaMemcpyAsync(fp4_blobs_[slot], h_fp4_blobs_[slot], (size_t) NE * sizeof(unsigned long long), cudaMemcpyHostToDevice, st);
+        cudaEventRecord(h_done_[slot], st);
+
+        const int64_t np = (int64_t) R * K;
+        const size_t out_b = ((size_t) np * std::max(F, L) * 2 + 255) & ~(size_t) 255;
+        const size_t a4h_b = (fp4::a4_bytes(np, 2 * F, NE) + 255) & ~(size_t) 255;
+        uint16_t* h16 = reinterpret_cast<uint16_t*>(pair_rows_);
+        void* a4h = (out_b + a4h_b <= pair_rows_bytes_)
+                        ? (reinterpret_cast<uint8_t*>(pair_rows_) + out_b)
+                        : reinterpret_cast<uint8_t*>(gu_);
+        void* a4x = h_;
+
+        fp4::quantize_tokens(xlat_, R, L, L, a4x, fp4_gsx_, st, /*two=*/true);
+        bk::moe_sort(ids_, R, K, NE, fp4_sort_scr_, fp4_bounds_, fp4_tok_, fp4_dst_, fp4_exp_, st);
+        fp4::plan_blocks(fp4_bounds_, NE, fp4_tile_off_, fp4_blk_off_, st);
+
+        fp4::Product gu;
+        gu.blobs = fp4_blobs_[slot];
+        gu.blk_off = fp4_blk_off_;
+        gu.blocks = fp4::max_blocks(np, NE);
+        gu.n = NE;
+        gu.w_rows = 2 * F;
+        gu.w_cols = L;
+        gu.a4 = a4x;
+        gu.gs = fp4_gsx_;
+        gu.bounds = fp4_bounds_;
+        gu.ids = fp4_tok_;
+        gu.tokens = R;
+        gu.swiglu = true;
+        gu.tail_off = (size_t) el.blob_bytes - 16;
+        gu.swiglu_limit = g_.clamp_exp[(size_t) l];
+        gu.dst_f16 = h16;
+        gu.ld_dst = F;
+        gu.two = true;
+        fp4::run(gu, st);
+
+        fp4::quantize_f16(h16, fp4_bounds_, fp4_tile_off_, NE, a4h, fp4_gsh_, F, F, np, st);
+
+        fp4::Product dn = gu;
+        dn.swiglu = false;
+        dn.ids = nullptr;
+        dn.w_off = lay.down_off;
+        dn.w_rows = L;
+        dn.w_cols = F;
+        dn.a4 = a4h;
+        dn.gs = fp4_gsh_;
+        dn.tile_off = fp4_tile_off_;
+        dn.dst_f16 = h16;
+        dn.dst_ids = fp4_dst_;
+        dn.ld_dst = L;
+        fp4::run(dn, st);
+
+        weighted_sum_tokens_f16(h16, rw_, R, K, L, lat_out_, st);
+        if (ringed) cudaEventRecord(ring_done_[slot], st);
+        const double t2 = now_ms();
+        t_issue_ms_ += t2 - t1;
+        t_moe_ms_ += t2 - t1;
     }
 
     // The routed experts of a prompt chunk, by expert: each used expert's blob is staged on the card (a copy from its slot, its
@@ -3527,6 +3677,29 @@ private:
         namespace mmq = basalt::prefill::mmq;
         const int K = g_.n_used, L = g_.n_latent, F = g_.n_ff_exp;
         const ExpertLayer& el = m_.pack().experts[(size_t) l];
+        if (layer_fp4_prompt(l, R)) {
+            const bool ringed = ring_ && R >= kRingRows && tier_ && ring_ready(tl, R);
+            const int slot = tl & 1;
+            const uint8_t* ring_base = ringed ? ring_ + (size_t) slot * (size_t) ring_cap_ * stride_ : nullptr;
+            const std::vector<int32_t>& rpos = ring_pos_[slot];
+            const int NE = g_.n_expert;
+            const uint8_t* ptrs[512];
+            bool all_gpu = true;
+            for (int e = 0; e < NE; ++e) {
+                const uint8_t* p = tier_->locate(tl, e).dev;
+                if (!p && ringed && (size_t) e < rpos.size() && rpos[(size_t) e] >= 0)
+                    p = ring_base + (size_t) rpos[(size_t) e] * stride_;
+                if (!p) {
+                    all_gpu = false;
+                    break;
+                }
+                ptrs[e] = p;
+            }
+            if (all_gpu) {
+                moe_prompt_fp4(l, tl, R, lay, ptrs, ringed);
+                return true;
+            }
+        }
         if (!mmq::fits(el.gu_type, 2 * F) || !mmq::fits(el.d_type, L)) {
             err = "the prompt MMQ path does not cover this layer's expert formats";
             return false;
@@ -4749,6 +4922,18 @@ private:
         return true;
     }
 
+    bool device_mask(uint32_t*& dev, const uint32_t* host, std::string& err) {
+        const size_t bytes = (((size_t) g_.n_vocab + 31u) / 32u) * sizeof(uint32_t);
+        if (dev == nullptr) {
+            void* v = nullptr;
+            if (cudaMalloc(&v, bytes) != cudaSuccess) { cudaGetLastError(); err = "out of device memory for a grammar mask"; return false; }
+            bufs_.push_back(v);
+            dev = (uint32_t*) v;
+        }
+        if (cudaMemcpyAsync(dev, host, bytes, cudaMemcpyHostToDevice, stream_) != cudaSuccess) { err = "the grammar mask upload failed"; return false; }
+        return true;
+    }
+
     // The picks of the last `rows` rows of logits_ (row t of the window is draw counter + t0 + t).
     bool pick(const model::DecodeRequest& r, int t0, int rows, std::string& err) {
         if (!draw(r, t0, rows, stream_, err)) return false;
@@ -4850,6 +5035,12 @@ private:
     bool prompt_pinned_ = false;   // the pinned prompt staging is in use (every expert on the main card)
     int32_t *h_tok_[2] = {nullptr, nullptr}, *h_bnd_[2] = {nullptr, nullptr}, *h_map_[2] = {nullptr, nullptr};
     const void **h_w_gu_[2] = {nullptr, nullptr}, **h_w_dn_[2] = {nullptr, nullptr};
+    size_t gu_bytes_ = 0, h_bytes_ = 0, pair_rows_bytes_ = 0;
+    int32_t *fp4_bounds_ = nullptr, *fp4_tile_off_ = nullptr, *fp4_blk_off_ = nullptr;
+    int32_t *fp4_tok_ = nullptr, *fp4_dst_ = nullptr, *fp4_exp_ = nullptr;
+    void* fp4_sort_scr_ = nullptr;
+    float *fp4_gsx_ = nullptr, *fp4_gsh_ = nullptr;
+    unsigned long long *fp4_blobs_[2] = {nullptr, nullptr}, *h_fp4_blobs_[2] = {nullptr, nullptr};
     int32_t *mmq_ident_ = nullptr, *heads_ids_ = nullptr, *heads_bounds_ = nullptr;
     void* xq_n_ = nullptr;   // quant_n
     void *q8_ = nullptr, *ex_xq_ = nullptr, *ex_scr_ = nullptr, *ex_plan_ = nullptr, *ex_plan2_ = nullptr;
@@ -4932,7 +5123,9 @@ private:
         int32_t *pick = nullptr, *pick_h = nullptr;
         float *h_x = nullptr, *h_rows = nullptr, *d_x = nullptr, *d_rows = nullptr;   // the tier's staging, per card
         int* d_hist = nullptr;                       // the sampler's history, on the head card
-        float *d_bias = nullptr, *d_mask = nullptr;  // ... with its bias and mask
+        float* d_bias = nullptr;
+        float* d_resample_bias = nullptr;
+        uint32_t* d_mask = nullptr;  // ... with its bias and mask
         size_t d_hist_len = 0;
         basalt::prefill::mmq::Context* mmq = nullptr;
         core::ExpertTier* lossy = nullptr;
@@ -4970,7 +5163,7 @@ private:
         a.ra_mark = ra_mark_; a.rope_dev = rope_dev_;
         a.fin = fin_; a.logits = logits_; a.lp = lp_; a.pick = pick_; a.pick_h = pick_h_;
         a.h_x = h_x_; a.h_rows = h_rows_; a.d_x = d_x_; a.d_rows = d_rows_;
-        a.d_hist = d_hist_; a.d_bias = d_bias_; a.d_mask = d_mask_; a.d_hist_len = d_hist_len_;
+        a.d_hist = d_hist_; a.d_bias = d_bias_; a.d_resample_bias = d_resample_bias_; a.d_mask = d_mask_; a.d_hist_len = d_hist_len_;
         a.mmq = mmq_; a.lossy = lossy_; a.lent = lent_; a.tier_lo = tier_lo_c_; a.tier_n = tier_n_c_;
         std::swap(a.sc, sc_); std::swap(a.tier, tier_); std::swap(a.away, away_); std::swap(a.big, big_);
         for (int i = 0; i < 2; ++i) {
@@ -4990,7 +5183,7 @@ private:
         ra_mark_ = b.ra_mark; rope_dev_ = b.rope_dev;
         fin_ = b.fin; logits_ = b.logits; lp_ = b.lp; pick_ = b.pick; pick_h_ = b.pick_h;
         h_x_ = b.h_x; h_rows_ = b.h_rows; d_x_ = b.d_x; d_rows_ = b.d_rows;
-        d_hist_ = b.d_hist; d_bias_ = b.d_bias; d_mask_ = b.d_mask; d_hist_len_ = b.d_hist_len;
+        d_hist_ = b.d_hist; d_bias_ = b.d_bias; d_resample_bias_ = b.d_resample_bias; d_mask_ = b.d_mask; d_hist_len_ = b.d_hist_len;
         mmq_ = b.mmq; lossy_ = b.lossy; lent_ = b.lent; tier_lo_c_ = b.tier_lo; tier_n_c_ = b.tier_n;
         std::swap(b.sc, sc_); std::swap(b.tier, tier_); std::swap(b.away, away_); std::swap(b.big, big_);
         for (int i = 0; i < 2; ++i) {
@@ -5027,7 +5220,9 @@ private:
     int64_t backed_ = 0;   // positions every card's memory is backed for
     std::vector<int32_t> hist_, picks_;
     bool bias_on_ = false;
-    float *d_bias_ = nullptr, *d_mask_ = nullptr;
+    float* d_bias_ = nullptr;
+    float* d_resample_bias_ = nullptr;
+    uint32_t* d_mask_ = nullptr;
     int* d_hist_ = nullptr;
     size_t d_hist_len_ = 0;
     int history_len_ = 0;
