@@ -188,6 +188,9 @@ __device__ __forceinline__ void cta_mbarrier_wait(std::uint64_t*, std::uint32_t)
 __device__ __forceinline__ void cta_mbarrier_arrive(std::uint64_t*) { __trap(); }
 __device__ __forceinline__ void cta_mbarrier_arrive_expect_tx(std::uint64_t*, std::uint32_t) { __trap(); }
 __device__ __forceinline__ void cta_mbarrier_fence_init() {}
+// The async proxy this fence orders against the generic one is the tensor copy's; with no tensor copy there is nothing
+// to order, so - like the init fence above - it is nothing rather than a trap.
+__device__ __forceinline__ void cta_fence_reads_before_refill() {}
 __device__ __forceinline__ void tma_load_2d(void*, const CUtensorMap*, int, int, std::uint64_t*) { __trap(); }
 #else
 __device__ __forceinline__ void cta_mbarrier_init(std::uint64_t* barrier, std::uint32_t arrivals) {
