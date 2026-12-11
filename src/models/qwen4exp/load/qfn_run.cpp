@@ -142,7 +142,9 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             return false;
         };
         o.native_dense = !holds("attn_output.weight") && !holds("ssm_out.weight");
-        o.hc_bf16 = !hc_fp8 && !holds("hc_attn_down.weight");
+        // the prompt path's hyper-connection scratch follows the form its reads take; a widened hc_fp8 pack never
+        // reads FP8 rows (8-bit copies of the values, bf16 where a read wants bf16), so its scratch is the bf16 one
+        o.hc_bf16 = !(hc_fp8 && !basalt::core::hc_fp8_widened()) && !holds("hc_attn_down.weight");
         basalt::core::NativeDense::set_served_elsewhere(std::move(i8_names));
     }
     const basalt::core::PackFiles pack_files = basalt::core::PackFiles::from(srcs);

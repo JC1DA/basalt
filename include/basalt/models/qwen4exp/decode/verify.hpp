@@ -42,6 +42,7 @@
 #include <map>
 #include <cstdint>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace basalt::kernels::cpu { class ExpertPool; }
@@ -907,9 +908,13 @@ bool hc8_table_has(const std::string& name, int rows, int cols);
 /// the copy itself (the key is returned); its bytes are copied from the table in `reads`' pass.  nullptr: no such
 /// copy, or no VRAM.
 const void* hc8_table_adopt(const std::string& name, const uint16_t* w, int rows, int cols, LoadPlan& reads);
+/// 8-bit copies of bf16 matrices the pack holds no copies of, quantized on the card that holds each one once the
+/// load's file reads have landed (a widened hc_fp8 pack keeps its injections bf16): each row is (matrix, rows, cols,
+/// the name to report when its copy failed).
+void hc8_prepare_on_card(LoadPlan& reads, std::vector<std::tuple<const void*, int, int, std::string>> rows);
 /// The pack's hc_fp8 matrices (the 2048-wide shape's only form of the hyper-connection down and up matrices): the
 /// device bytes of the copies a card holding the layers [lb, le) places (those layers' and the head's, not the draft
-/// layer's).
+/// layer's) - the FP8 rows, or their 8-bit copies where the build has no FP8 multiply (hc_fp8_widened).
 uint64_t hc_fp8_bytes(int64_t lb, int64_t le);
 /// Adds every such matrix to `wt` as an FP8 row (WeightTable::add_fp8), the layers [lb, le)'s and the head's on the
 /// current device at `at` (null: an allocation of its own) and registered with hc_fp8; the others not resident.  The
