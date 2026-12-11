@@ -1,20 +1,25 @@
 // src/prefill/q8_gemm.cu - see include/basalt/prefill/q8_gemm.hpp.
-// Blackwell TMA + int8 tensor-core GEMM for block-32 Q8_0 matrices in planes:
+// Int8 tensor-core GEMM for block-32 Q8_0 matrices in planes, the stage's tile streamed by bulk tensor copies (or, on a
+// card without them, by async copies - see async_stage.cuh):
 // - Large shapes (>= 12 waves at 128x128): 16-warp unified 128x128 double-buffered TMA kernel (70 KiB SMEM, 128 regs, 0 spills).
 // - Smaller / narrower shapes: 2-CTA/SM warp-specialized 64x64 TMA kernel (35 KiB SMEM, ldmatrix.x4 A & B, 0 spills).
 // - Quantizer: vectorized 128-element warp quantizer (4 blocks of 32 floats per warp via float4/char4).
 #include "basalt/core/cuda_cc.hpp"   // BASALT_CUDA_CC: which compute capability this build is for
+#include "basalt/prefill/async_stage.cuh"
 #include "basalt/prefill/q8_gemm.hpp"
 
-// The two GEMM pipelines here are warp-specialized tensor-copy (TMA) kernels: below sm_120 there are no tensor
-// copies, no mbarrier and no block-scaled integer MMA, so this build does not compile them at all and their
-// launcher says so.  It follows the build's compute capability, not `__CUDA_ARCH__`, because the host half of
-// the file builds tensor maps by it too.
-#if BASALT_CUDA_CC < 120
-#define BASALT_Q8_TMA_KERNELS 0
-#else
+// The two GEMM pipelines here are warp-specialized. Their stage's tile is one bulk tensor copy (TMA) where the build
+// has it; below that the same swizzled tile is staged by async copies issued by the staging threads and the stage's
+// barrier counts their arrivals instead of the copy's bytes (async_stage.cuh), so both read the same fragments and
+// store the same bits. A build older than either has no GEMM here and its launcher says so.  It follows the build's
+// compute capability, not `__CUDA_ARCH__`, because the host half of the file builds tensor maps by it too.
+#if BASALT_CUDA_CC >= 120
 #define BASALT_Q8_TMA_KERNELS 1
+#else
+#define BASALT_Q8_TMA_KERNELS 0
 #endif
+#define BASALT_Q8_ASYNC_STAGES (BASALT_CUDA_CC >= 80 && BASALT_CUDA_CC < 120)
+#define BASALT_Q8_GEMM (BASALT_Q8_TMA_KERNELS || BASALT_Q8_ASYNC_STAGES)
 
 #include <cuda.h>
 #include <cuda_bf16.h>
@@ -29,6 +34,8 @@
 
 namespace basalt::prefill::q8 {
 namespace {
+
+namespace stage = basalt::prefill::async_stage;
 
 constexpr int BK = 128, ST = 2;
 constexpr int MAX_SEG = 3;
@@ -63,6 +70,7 @@ struct Seg {
 
 struct Args {
     TmaDesc tm[1 + MAX_SEG];
+    const void* plane[1 + MAX_SEG];   // the same planes as plain pointers: what this build's staging copies read
     Seg seg[MAX_SEG];
     const float* a_scale;
     int nseg, ntok, tok_tiles, total_tiles, k_tiles, k_blocks, a_sc_ld, epi;
@@ -88,14 +96,15 @@ __device__ __forceinline__ void mb_init(unsigned long long* b, unsigned n) {
     asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(su(b)), "r"(n) : "memory");
 }
 __device__ __forceinline__ void mb_wait(unsigned long long* b, unsigned phase) {
+#if BASALT_Q8_TMA_KERNELS
     asm volatile("{\n.reg .pred d;\nw_%=:\nmbarrier.try_wait.parity.shared::cta.b64 d, [%0], %1, %2;\n@d bra e_%=;\nbra w_%=;\ne_%=:\n}\n"
                  ::"r"(su(b)), "r"(phase), "r"(0x989680u) : "memory");
+#else
+    stage::wait(b, phase);
+#endif
 }
 __device__ __forceinline__ void mb_arrive(unsigned long long* b) {
     asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(su(b)) : "memory");
-}
-__device__ __forceinline__ void mb_expect(unsigned long long* b, unsigned bytes) {
-    asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(su(b)), "r"(bytes) : "memory");
 }
 __device__ __forceinline__ void cp_mb_arrive(unsigned long long* b) {
     asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];" ::"r"(su(b)) : "memory");
@@ -103,13 +112,24 @@ __device__ __forceinline__ void cp_mb_arrive(unsigned long long* b) {
 __device__ __forceinline__ void cp16(void* dst, const void* src) {
     asm volatile("cp.async.ca.shared.global [%0], [%1], 16;" ::"r"(su(dst)), "l"(src) : "memory");
 }
+#if BASALT_Q8_TMA_KERNELS
+__device__ __forceinline__ void mb_expect(unsigned long long* b, unsigned bytes) {
+    asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(su(b)), "r"(bytes) : "memory");
+}
 __device__ __forceinline__ void tma2d(void* dst, const TmaDesc* m, int k, int r, unsigned long long* b) {
     asm volatile("cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], [%4];"
                  ::"r"(su(dst)), "l"(m), "r"(k), "r"(r), "r"(su(b)) : "memory");
 }
+#endif
 __device__ __forceinline__ int sw(int row, int byte) { return row * BK + (byte ^ ((row & 7) << 4)); }
 
-#if BASALT_Q8_TMA_KERNELS
+// the 16-byte runs of one K tile that exist: its last can be short (a plane's columns a multiple of 64, BK 128)
+__device__ __forceinline__ int k_runs(int kt, int k_blocks) {
+    const int blocks = k_blocks - kt * (BK / 32);
+    return blocks >= BK / 32 ? BK / 16 : blocks * 2;
+}
+
+#if BASALT_Q8_GEMM
 __global__ __launch_bounds__(160, 2)
 void gemm_64x64_ws_kernel(const __grid_constant__ Args p) {
     constexpr int BT = 64, BR = 64, WT = 2, WR = 2;
@@ -127,11 +147,14 @@ void gemm_64x64_ws_kernel(const __grid_constant__ Args p) {
 
     if (threadIdx.x == 0) {
         for (int s = 0; s < ST; ++s) {
-            mb_init(full + s, 1);
+            // the stage's barrier: the tensor copy's one thread, or the staging warp's copies
+            mb_init(full + s, BASALT_Q8_TMA_KERNELS ? 1 : 32);
             mb_init(full_sc + s, 32);
             mb_init(empty + s, WT * WR);
         }
+#if BASALT_Q8_TMA_KERNELS
         asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+#endif
     }
     __syncthreads();
 
@@ -148,6 +171,7 @@ void gemm_64x64_ws_kernel(const __grid_constant__ Args p) {
     const int row0 = (rt - seg.tile0) * BR;
     const int tok0 = tt * BT;
     const int full_kt = p.k_blocks >> 2;
+    const int64_t k_ld = (int64_t) p.k_blocks * 32;   // the planes' rows: the products' K bytes apart
 
     if (threadIdx.x < 32) {
         const int lane = (int) threadIdx.x;
@@ -156,11 +180,19 @@ void gemm_64x64_ws_kernel(const __grid_constant__ Args p) {
         for (int kt = 0; kt < p.k_tiles; ++kt) {
             const int st = kt & 1;
             mb_wait(empty + st, 1u ^ ((kt >> 1) & 1u));
+#if BASALT_Q8_TMA_KERNELS
             if (lane == 0) {
                 mb_expect(full + st, (BT + BR) * BK);
                 tma2d(act + st * BT * BK, &p.tm[0], kt * BK, tok0, full + st);
                 tma2d(wt + st * BR * BK, &p.tm[1 + si], kt * BK, row0, full + st);
             }
+#else
+            stage::tile<BK, BT, 32>(act + st * BT * BK, p.plane[0], k_ld, p.ntok, tok0, kt * BK,
+                                    k_runs(kt, p.k_blocks), lane);
+            stage::tile<BK, BR, 32>(wt + st * BR * BK, p.plane[1 + si], k_ld, seg.rows, row0, kt * BK,
+                                    k_runs(kt, p.k_blocks), lane);
+            cp_mb_arrive(full + st);
+#endif
             const int kb = kt * 4;
             float* ad = asc + st * 4 * BT;
             __half* wd = wsc + st * 4 * BR;
@@ -235,7 +267,11 @@ void gemm_64x64_ws_kernel(const __grid_constant__ Args p) {
                 }
             }
         }
+#if BASALT_Q8_TMA_KERNELS
+        // the stage's reads are ordered before the tensor copy's async-proxy refill; an async copy needs no fence,
+        // the slot's release alone orders them
         asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+#endif
         __syncwarp();
         if (lane == 0) mb_arrive(empty + st);
     };
@@ -282,7 +318,7 @@ void gemm_64x64_ws_kernel(const __grid_constant__ Args p) {
 }
 #endif
 
-#if BASALT_Q8_TMA_KERNELS
+#if BASALT_Q8_GEMM
 __global__ __launch_bounds__(512, 1)
 void gemm_128x128_u16_kernel(const __grid_constant__ Args p) {
     constexpr int BT = 128, BR = 128, WR = 4;
@@ -299,10 +335,13 @@ void gemm_128x128_u16_kernel(const __grid_constant__ Args p) {
 
     if (threadIdx.x == 0) {
         for (int s = 0; s < ST; ++s) {
-            mb_init(full + s, 1);
+            // the stage's barrier: the tensor copy's one thread, or every staging thread's copies
+            mb_init(full + s, BASALT_Q8_TMA_KERNELS ? 1 : 512);
             mb_init(full_sc + s, 64);
         }
+#if BASALT_Q8_TMA_KERNELS
         asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+#endif
     }
     __syncthreads();
 
@@ -322,11 +361,22 @@ void gemm_128x128_u16_kernel(const __grid_constant__ Args p) {
 
     const auto issue_stage = [&](int kt) {
         const int st = kt & 1;
+#if BASALT_Q8_TMA_KERNELS
         if (threadIdx.x == 0) {
             mb_expect(full + st, (BT + BR) * BK);
             tma2d(act + st * BT * BK, &p.tm[0], kt * BK, tok0, full + st);
             tma2d(wt + st * BR * BK, &p.tm[1 + si], kt * BK, row0, full + st);
         }
+#else
+        // every thread of the block stages its own runs of the next stage: the barrier that ended the last K tile has
+        // already left this slot to no reader
+        const int64_t k_ld = (int64_t) p.k_blocks * 32;   // the planes' rows: the products' K bytes apart
+        stage::tile<BK, BT, 512>(act + st * BT * BK, p.plane[0], k_ld, p.ntok, tok0, kt * BK, k_runs(kt, p.k_blocks),
+                                 (int) threadIdx.x);
+        stage::tile<BK, BR, 512>(wt + st * BR * BK, p.plane[1 + si], k_ld, seg.rows, row0, kt * BK,
+                                 k_runs(kt, p.k_blocks), (int) threadIdx.x);
+        stage::copies_arrive(full + st);
+#endif
         if (threadIdx.x < 64) {
             const int tid = (int) threadIdx.x;
             const int kb = kt * 4;
@@ -404,7 +454,9 @@ void gemm_128x128_u16_kernel(const __grid_constant__ Args p) {
                 }
             }
         }
+#if BASALT_Q8_TMA_KERNELS
         asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+#endif
         __syncthreads();
     };
 
@@ -557,6 +609,7 @@ __global__ void transpose_scales_kernel(const uint16_t* __restrict__ src, int64_
 
 size_t scale_off(int64_t rows, int64_t cols) { return ((size_t) rows * (size_t) cols + 15) & ~size_t(15); }
 
+#if BASALT_Q8_TMA_KERNELS
 using EncodeFn = CUresult (*)(CUtensorMap*, CUtensorMapDataType, cuuint32_t, void*, const cuuint64_t*,
                               const cuuint64_t*, const cuuint32_t*, const cuuint32_t*, CUtensorMapInterleave,
                               CUtensorMapSwizzle, CUtensorMapL2promotion, CUtensorMapFloatOOBfill);
@@ -590,6 +643,7 @@ void tmap(TmaDesc* out, const void* base, int64_t rows, int64_t cols, int box_ro
     }
     std::memcpy(out, &m, sizeof m);
 }
+#endif
 
 }  // namespace
 
@@ -680,18 +734,18 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
         basalt::log::error("basalt", "prefill q8: %d segments of %lld columns", nseg, (long long) w_cols);
         std::exit(1);
     }
-#if !BASALT_Q8_TMA_KERNELS
-    // No pipeline in this file can take the shape: the two GEMMs are sm_120 tensor-copy kernels (see
-    // BASALT_Q8_TMA_KERNELS) and the quantizer alone has nothing to multiply.  Stopping beats launching
-    // nothing and handing back the buffer the caller passed as the output.
-    basalt::log::error("basalt", "prefill q8: this build has no sm_120 GEMM pipeline");
+#if !BASALT_Q8_GEMM
+    // Neither staging the two GEMMs know (a tensor copy, or async copies) is in this build, and the quantizer alone has
+    // nothing to multiply.  Stopping beats launching nothing and handing back the buffer the caller passed as the output.
+    basalt::log::error("basalt", "prefill q8: this build has no int8 tensor-core GEMM pipeline (%lld columns, %lld rows)",
+                       (long long) w_cols, (long long) rows);
     std::exit(1);
 #endif
     static std::atomic<bool> configured[64];
     int dev = 0;
     cudaGetDevice(&dev);
     if (dev >= 0 && dev < 64 && !configured[dev].load(std::memory_order_acquire)) {
-#if BASALT_Q8_TMA_KERNELS
+#if BASALT_Q8_GEMM
         cudaFuncSetAttribute(gemm_64x64_ws_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes<64, 64>());
         cudaFuncSetAttribute(gemm_128x128_u16_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes<128, 128>());
 #endif
@@ -715,11 +769,17 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
     const int br = use_128 ? 128 : 64;
 
     Args p{};
+    p.plane[0] = act;
+#if BASALT_Q8_TMA_KERNELS
     tmap(&p.tm[0], act, rows, w_cols, bt);
+#endif
     int tiles = 0;
     for (int i = 0; i < nseg; ++i) {
         const Segment& s = seg[i];
+        p.plane[1 + i] = s.w;
+#if BASALT_Q8_TMA_KERNELS
         tmap(&p.tm[1 + i], s.w, s.rows, w_cols, br);
+#endif
         p.seg[i] = {reinterpret_cast<const __half*>(s.w_scales_t), s.dst, s.ld_dst, (int) s.rows,
                     (int) scale_plane_ld(s.rows), tiles};
         tiles += (int) ((s.rows + br - 1) / br);
@@ -734,7 +794,7 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
     p.a_sc_ld = (int) act_scale_ld(rows);
     p.epi = (int) epi;
     const unsigned grid = (unsigned) (p.tok_tiles * p.total_tiles);
-#if BASALT_Q8_TMA_KERNELS
+#if BASALT_Q8_GEMM
     if (use_128) {
         gemm_128x128_u16_kernel<<<grid, 512, smem_bytes<128, 128>(), (cudaStream_t) stream>>>(p);
     } else {
