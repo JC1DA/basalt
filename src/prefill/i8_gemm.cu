@@ -5,6 +5,7 @@
 // k32 steps of a stage and accumulate the whole K in registers; the token and row scales are applied once at the end.
 // Here on the int8 mma (m16n8k32 s8, int32 accumulators: exact over any K the models have).
 #include "basalt/prefill/i8_gemm.hpp"
+#include "basalt/prefill/async_stage.cuh"
 #include "basalt/prefill/i8_rows.cuh"
 
 #include <cuda.h>
@@ -23,7 +24,10 @@
 namespace basalt::prefill::i8 {
 namespace {
 
+namespace stage = basalt::prefill::async_stage;
+
 constexpr int BK = 128;   // K per stage (one 128-byte swizzle row)
+constexpr int kStagers = 32;   // the producer warp: its one thread issues a tensor copy, the whole warp issues async copies
 
 void ck(const char* what) {
     const cudaError_t e = cudaGetLastError();
@@ -49,6 +53,7 @@ struct Seg {
 };
 struct Args {
     TmaDesc tm[1 + kMaxSegments];   // activations, then each segment's weights
+    const void* plane[1 + kMaxSegments];   // the same planes as plain pointers: what this build's staging copies read
     Seg seg[kMaxSegments];
     const float* a_scale;           // [tokens]
     int* part;                      // split K: the splits' int32 sums [split][tokens][part_ld] (each segment's rows from its
@@ -119,53 +124,44 @@ __device__ __forceinline__ void mma_s8(int (&c)[4], unsigned a0, unsigned a1, un
                  : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
-// The GEMM here is one warp-specialized tensor-copy pipeline: below sm_90 there are no tensor copies and no mbarrier
-// with transaction counts, so its primitives keep their signatures and stop in their bodies, and launch says so.  It
-// follows the build's compute capability, not `__CUDA_ARCH__`, because the host half of the file builds tensor maps by
-// it too.  The gemv, quantize and split-K finish kernels have no such requirement and stay as they are.
-#if BASALT_CUDA_CC < 90
-#define BASALT_I8_TMA_KERNELS 0
-#else
+// The GEMM here is one warp-specialized pipeline over a shared-memory ring. Its stage's tile is one bulk tensor copy on
+// sm_90 and newer; below that the same swizzled tile is staged by async copies issued by the whole producer warp and the
+// ring's barriers count arrivals instead of bytes (async_stage.cuh), so both read the same fragments and store the same
+// bits. A build for a card older than either has no pipeline: the primitives keep their signatures and stop in their
+// bodies, and launch says so.  It follows the build's compute capability, not `__CUDA_ARCH__`, because the host half of
+// the file builds tensor maps by it too.  The gemv, quantize and split-K finish kernels have no such requirement and
+// stay as they are.
+#if BASALT_CUDA_CC >= 90
 #define BASALT_I8_TMA_KERNELS 1
+#else
+#define BASALT_I8_TMA_KERNELS 0
 #endif
+#define BASALT_I8_ASYNC_STAGES (BASALT_CUDA_CC >= 80 && BASALT_CUDA_CC < 90)
+#define BASALT_I8_GEMM (BASALT_I8_TMA_KERNELS || BASALT_I8_ASYNC_STAGES)
 
 __device__ __forceinline__ void mb_init(unsigned long long* b, unsigned n) {
-#if BASALT_I8_TMA_KERNELS
     asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(su(b)), "r"(n) : "memory");
-#else
-    (void) b; (void) n; __trap();
-#endif
 }
 __device__ __forceinline__ void mb_wait(unsigned long long* b, unsigned phase) {
 #if BASALT_I8_TMA_KERNELS
     asm volatile("{\n.reg .pred d;\nw_%=:\nmbarrier.try_wait.parity.shared::cta.b64 d, [%0], %1, %2;\n@d bra e_%=;\nbra w_%=;\ne_%=:\n}\n"
                  ::"r"(su(b)), "r"(phase), "r"(0x989680u) : "memory");
 #else
-    (void) b; (void) phase; __trap();
+    stage::wait(b, phase);
 #endif
 }
 __device__ __forceinline__ void mb_arrive(unsigned long long* b) {
-#if BASALT_I8_TMA_KERNELS
     asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(su(b)) : "memory");
-#else
-    (void) b; __trap();
-#endif
 }
-__device__ __forceinline__ void mb_expect(unsigned long long* b, unsigned bytes) {
 #if BASALT_I8_TMA_KERNELS
+__device__ __forceinline__ void mb_expect(unsigned long long* b, unsigned bytes) {
     asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(su(b)), "r"(bytes) : "memory");
-#else
-    (void) b; (void) bytes; __trap();
-#endif
 }
 __device__ __forceinline__ void tma2d(void* dst, const TmaDesc* map, int k, int row, unsigned long long* bar) {
-#if BASALT_I8_TMA_KERNELS
     asm volatile("cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], [%4];"
                  ::"r"(su(dst)), "l"(map), "r"(k), "r"(row), "r"(su(bar)) : "memory");
-#else
-    (void) dst; (void) map; (void) k; (void) row; (void) bar; __trap();
-#endif
 }
+#endif
 __device__ __forceinline__ void cp_async4(void* dst, const void* src) {
     asm volatile("cp.async.ca.shared.global [%0], [%1], 4;" ::"r"(su(dst)), "l"(src) : "memory");
 }
@@ -238,7 +234,8 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ 
     if (threadIdx.x == 0) {
 #pragma unroll
         for (int s = 0; s < C::ST; ++s) {
-            mb_init(full + s, 1);
+            // a stage's barrier: the tensor copy's one issuing thread, or every staging thread's copies
+            mb_init(full + s, BASALT_I8_TMA_KERNELS ? 1 : kStagers);
             mb_init(empty + s, C::WT * C::WR);
         }
         mb_init(landed, C::NT - 32);   // every consumer thread's copies
@@ -248,6 +245,7 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ 
     }
     __syncthreads();
     if (threadIdx.x < 32) {
+#if BASALT_I8_TMA_KERNELS
         if (threadIdx.x == 0) {
             int n = 0;   // the stages issued so far: the ring's slot and phase run on across pieces
             for_pieces([&](const Piece& pc) {
@@ -260,6 +258,26 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ 
                 }
             });
         }
+#else
+        // one warp stages every stage: the whole tile's 16-byte runs split over its threads, the lane that waits on the
+        // slot for the others, and the stage's barrier set going once every thread's copies have landed
+        const int64_t ld = (int64_t) p.k_tiles * BK;   // the plane's rows: w_cols bytes apart, the products' K
+        const int pt = (int) threadIdx.x;
+        int n = 0;
+        for_pieces([&](const Piece& pc) {
+            const void* w = p.plane[1 + pc.si];
+            const int64_t wrows = p.seg[pc.si].rows;
+            for (int kt = 0; kt < pc.kn; ++kt, ++n) {
+                const int st = n % C::ST;
+                if (pt == 0) mb_wait(empty + st, 1u ^ ((n / C::ST) & 1u));
+                __syncwarp();
+                const int k0 = (pc.kt0 + kt) * BK;
+                stage::tile<BK, C::BT, kStagers>(act + st * C::BT * BK, p.plane[0], ld, p.ntok, pc.tok0, k0, BK / 16, pt);
+                stage::tile<BK, C::BR, kStagers>(wt + st * C::BR * BK, w, ld, wrows, pc.row0, k0, BK / 16, pt);
+                stage::copies_arrive(full + st);
+            }
+        });
+#endif
         return;
     }
     const int tid = threadIdx.x - 32, lane = tid & 31, warp = tid >> 5, wtk = warp / C::WR, wrw = warp % C::WR;
@@ -320,8 +338,11 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ 
                         mma_s8(acc[mt][mr], af[slot][mt][0], af[slot][mt][1], af[slot][mt][2], af[slot][mt][3], bf[slot][mr][0],
                                bf[slot][mr][1]);
             }
-            // the stage's reads (generic proxy) are ordered before the producer's async-proxy refill
+            // the stage's reads (generic proxy) are ordered before the tensor copy's async-proxy refill; an async copy
+            // needs no fence, the slot's release alone orders them
+#if BASALT_I8_TMA_KERNELS
             asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+#endif
             // release once every lane of the warp has finished its shared reads
             __syncwarp();
             if (lane == 0) mb_arrive(empty + st);
@@ -524,6 +545,7 @@ __global__ void __launch_bounds__(QT) quantize_kernel(const T* __restrict__ x, i
 
 size_t scale_off(int64_t rows, int64_t cols) { return ((size_t) rows * (size_t) cols + 15) & ~(size_t) 15; }
 
+#if BASALT_I8_TMA_KERNELS
 using EncodeFn = CUresult (*)(CUtensorMap*, CUtensorMapDataType, cuuint32_t, void*, const cuuint64_t*, const cuuint64_t*,
                               const cuuint32_t*, const cuuint32_t*, CUtensorMapInterleave, CUtensorMapSwizzle,
                               CUtensorMapL2promotion, CUtensorMapFloatOOBfill);
@@ -553,6 +575,7 @@ void tmap(TmaDesc* out, const void* base, int64_t rows, int64_t cols, int box_ro
     }
     std::memcpy(out, &m, sizeof m);
 }
+#endif
 
 int sm_count() {
     static std::atomic<int> n{0};
@@ -626,12 +649,17 @@ struct StreamK {
 template <class C>
 void launch(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t tokens, Epilogue epi, cudaStream_t stream,
             int splits = 1, int* part = nullptr, StreamK sk = {}, bool persist = false) {
-#if !BASALT_I8_TMA_KERNELS
-    // The caller's other path is gemv_segmented, which reads the planes without tensor copies; a caller that came here
-    // asked for a shape the GEMV tiles cannot hold, so it stops rather than gets an output buffer nobody wrote.
+#if !BASALT_I8_GEMM
+    // Neither staging this pipeline knows (a tensor copy, or async copies) is in this build; the caller's other path is
+    // gemv_segmented, which reads the planes without either, so a caller that came here asked for a shape the GEMV tiles
+    // cannot hold and stops rather than gets an output buffer nobody wrote.
     (void) seg; (void) nseg; (void) w_cols; (void) act; (void) tokens; (void) epi; (void) stream;
     (void) splits; (void) part; (void) sk; (void) persist;
-    basalt::log::error("basalt", "i8 gemm: this build has no sm_90 tensor-copy GEMM pipeline");
+    basalt::log::error("basalt",
+                       "i8 gemm: this build has no int8 tensor-core GEMM pipeline (%dx%d tile, %d segments, %lld rows, "
+                       "%lld columns, %lld tokens, %d splits, %d stream-K CTAs, persistent %d)",
+                       C::BT, C::BR, nseg, (long long) seg[0].rows, (long long) w_cols, (long long) tokens, splits, sk.ctas,
+                       (int) persist);
     std::exit(1);
 #else
     static std::atomic<bool> raised[64];
@@ -646,11 +674,17 @@ void launch(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64
         raised[dev].store(true, std::memory_order_release);
     }
     Args p{};
+    p.plane[0] = act;
+#if BASALT_I8_TMA_KERNELS
     tmap(&p.tm[0], act, tokens, w_cols, C::BT);
+#endif
     int tiles = 0;
     for (int i = 0; i < nseg; ++i) {
         const Segment& s = seg[i];
+        p.plane[1 + i] = s.w;
+#if BASALT_I8_TMA_KERNELS
         tmap(&p.tm[1 + i], s.w, s.rows, w_cols, C::BR);
+#endif
         p.seg[i] = {s.scales ? s.scales : plane_scales(const_cast<void*>(s.w), s.rows, w_cols), s.dst, s.ld_dst, (int) s.rows,
                     tiles, nullptr, p.part_ld, wide_stores(s, epi)};
         tiles += (int) ((s.rows + C::BR - 1) / C::BR);
