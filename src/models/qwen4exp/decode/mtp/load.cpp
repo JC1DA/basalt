@@ -316,19 +316,31 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
     }
     {
         if (hc_fp8_loaded()) {   // the 2048-wide shape: the down and up matrices are the pack's FP8 rows (their only form)
-            const int LR = (int) g.hc_lr, D = (int) (g.hc * g.n_embd);
-            for (const char* p : {"attn_hyper_connection.", "mlp_hyper_connection.", "hyper_connection_mixer."})
+            const bool widen = hc_fp8_widened();   // no FP8 multiply here: the draft layer reads 8-bit copies of them
+            const int LR = (int) g.hc_lr, D = (int) (g.hc * g.n_embd), HCn = (int) g.hc;
+            std::vector<std::tuple<const void*, int, int, std::string>> on_card;
+            for (const char* p : {"attn_hyper_connection.", "mlp_hyper_connection.", "hyper_connection_mixer."}) {
                 for (const auto& [m, rows, cols] : {std::make_tuple("input_mix_weight_down.weight", LR, D),
                                                     std::make_tuple("input_mix_weight_up.weight", D, LR)}) {
                     Tensor t;
                     t.name = std::string(p) + m;
-                    t.kind = "fp8";
+                    t.kind = widen ? "bf16" : "fp8";   // an 8-bit copy stands in for the bf16 matrix, as the blob's do
                     t.rows = rows;
                     t.cols = cols;
                     t.dev = hc_fp8_draft("mtp." + t.name, rows, cols, plan);
-                    if (t.dev == nullptr) { err = "mtp: no FP8 copy of " + t.name + " (the pack's hc_fp8 section)"; return false; }
+                    if (t.dev == nullptr) {
+                        err = "mtp: no " + (widen ? std::string("8-bit copy") : std::string("FP8 copy")) + " of " +
+                              t.name + " (the pack's hc_fp8 section)";
+                        return false;
+                    }
                     tensors_.push_back(t);
                 }
+                // the injections the blob keeps in bf16 have no copy in a widened pack: their reads need one
+                const std::string inj = std::string(p) + "block_inject_weight.weight";
+                if (const uint16_t* w = widen ? bf16(inj.c_str()) : nullptr; w != nullptr)
+                    on_card.emplace_back(w, HCn, D, inj);
+            }
+            hc8_prepare_on_card(plan, std::move(on_card));
         } else if (basalt::kernels::hc8_enabled()) {   // the draft layer's reads on 8-bit copies too
             const int LR = (int) g.hc_lr, D = (int) (g.hc * g.n_embd), HCn = (int) g.hc;
             for (const char* p : {"attn_hyper_connection.", "mlp_hyper_connection.", "hyper_connection_mixer."}) {

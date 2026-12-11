@@ -46,10 +46,13 @@ bool MtpDrafter::is_hc8_matrix(const Tensor& t) {
 
 bool MtpDrafter::plan_bytes(const MtpFiles& files, const ModelGeometry& g, uint64_t& out, std::string& err) {
     uint64_t dense = files.dense.size();
-    if (hc_fp8_loaded()) {   // the 2048-wide shape: the blob holds no down or up matrix; their FP8 rows beside it
+    if (hc_fp8_loaded()) {   // the 2048-wide shape: the blob holds no down or up matrix; their FP8 rows beside it, or
+                             // the 8-bit copies of them where the build has no FP8 multiply (hc_fp8_widened)
         for (const auto& [name, c] : hc_fp8_all())
             if (name.rfind("mtp.", 0) == 0)
-                dense += (((uint64_t) c.rows * c.cols + 255) & ~255ull) + (((uint64_t) c.rows * 2 + 255) & ~255ull);
+                dense += hc_fp8_widened()
+                             ? (uint64_t) c.rows * c.cols + (uint64_t) c.rows * ((((uint64_t) c.cols / 32) + 7) & ~7ull) * 2
+                             : (((uint64_t) c.rows * c.cols + 255) & ~255ull) + (((uint64_t) c.rows * 2 + 255) & ~255ull);
     } else if (basalt::kernels::hc8_only()) {   // the dense blob without the matrices that are held as 8-bit copies only
         std::vector<Tensor> tensors;
         if (!parse_index(files.index, tensors, err)) return false;
