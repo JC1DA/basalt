@@ -176,5 +176,16 @@ const HcFp8Copy* hc_fp8_find(const std::string& name, int rows, int cols);
 bool hc_fp8_loaded();
 /// Every copy, by name.
 const std::map<std::string, HcFp8Copy>& hc_fp8_all();
+/// Whether this build can multiply the pack's FP8 rows. The reads that do use the block-scaled E4M3 tensor-core
+/// multiply, which is Blackwell's (prefill's plain E4M3 form wants sm_89 or newer), so a pack that holds its
+/// hyper-connection matrices only as FP8 rows runs whole on sm_120 and newer.
+bool hc_fp8_mul_supported();
+/// Whether this pack's FP8 rows load widened: the pack has an hc_fp8 section and this build cannot multiply its rows,
+/// so they become bf16 matrices and the 8-bit copies the verify reads, both derived from the FP8 values (their
+/// engine forms on every card that has no FP8 multiply). False when the pack holds no FP8 rows.
+bool hc_fp8_widened();
+/// An E4M3 code (FP8: 4 exponent bits of bias 7, 3 mantissa bits, no infinities, 0x7f and 0xff NaN) as fp32: exact
+/// for every code, the row's BF16 scale left to the caller.
+float f32_from_e4m3(uint8_t code);
 
 }  // namespace basalt::core

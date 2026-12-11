@@ -2,11 +2,14 @@
 // hc8 table.  Host only.  See the header.
 #include "basalt/core/model_file.hpp"
 
+#include "basalt/core/cuda_cc.hpp"
+
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cmath>
 #include <cstdio>
@@ -579,5 +582,34 @@ const HcFp8Copy* hc_fp8_find(const std::string& name, int rows, int cols) {
 
 bool hc_fp8_loaded() { return !hc_fp8_table().empty(); }
 const std::map<std::string, HcFp8Copy>& hc_fp8_all() { return hc_fp8_table(); }
+
+bool hc_fp8_mul_supported() {
+    // The multiply the FP8 hyper-connection rows are read with is the block-scaled E4M3 one (fp8_tma's
+    // mma_fp8_e4m3, the mix chain of hc_fp8_mix.cu), which is sm_120's; the plain E4M3 form prefill's fp8_a8_gemm
+    // uses is sm_89's. A pack that holds these matrices only as FP8 rows needs both, so it is whole on sm_120.
+#if BASALT_CUDA_CC >= 120
+    return true;
+#else
+    return false;
+#endif
+}
+
+bool hc_fp8_widened() { return hc_fp8_loaded() && !hc_fp8_mul_supported(); }
+
+float f32_from_e4m3(uint8_t code) {
+    // E4M3: the exponent field 15 with a full mantissa is NaN (0x7f, 0xff), every other code is finite -
+    // (1 + m/8) x 2^(e-7) with a bias of 7, and m x 2^-9 for the subnormals. 248 of the 256 codes are values.
+    static const std::array<float, 256> table = [] {
+        std::array<float, 256> t{};
+        for (int c = 0; c < 256; ++c) {
+            const int e = (c >> 3) & 15, m = c & 7;
+            float v = e == 0 ? (float) m * 0x1p-9f : std::ldexp(1.0f + (float) m / 8.0f, e - 7);
+            if (e == 15 && m == 7) v = std::numeric_limits<float>::quiet_NaN();
+            t[c] = (c & 0x80) ? -v : v;
+        }
+        return t;
+    }();
+    return table[code];
+}
 
 }  // namespace basalt::core

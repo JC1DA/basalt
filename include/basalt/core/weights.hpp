@@ -157,6 +157,10 @@ public:
     /// scales [ne1] at `scales` (WeightRef::fp8_scales), both on the table's device; both null: a row this device does
     /// not hold (resident false).  False when the row exists.
     bool add_fp8(const std::string& name, int64_t ne0, int64_t ne1, const void* codes, const void* scales);
+    /// Add a row the dense pool does not hold: a bf16 matrix this build derived from another form (an hc_fp8 pack's
+    /// hyper-connection rows on a card with no FP8 multiply), engine form Bf16InF32 with the [ne1][ne0] values at
+    /// `data` on the table's device; null: a row this device does not hold (resident false).  False when it exists.
+    bool add_bf16(const std::string& name, int64_t ne0, int64_t ne1, const void* data);
     /// Attach a row's int8 form (WeightRef::i8).  False when there is no such row.
     bool set_i8(const std::string& name, const void* codes, const void* scales);
     /// Serve a row from a native matrix (WeightRef::native_data) of another form. False when there is no such row or it
