@@ -233,7 +233,20 @@ bool KernelOps::ensure_tier(std::string& err) {
         c.has_exl3 = st.exl3;
         c.has_gguf = st.gguf;
         c.has_v8 = st.v8;
-        c.share_g.assign((size_t) g_.n_layers * (kMaxK + 1), nullptr);
+        // The replay reads the weight addresses from the mapped plan. Only the types and
+        // clamp vary by layer in a uniform layer's graph, and the scratch belongs to the card.
+        c.share_base.resize(g_.n_layers);
+        const auto& layers = m_.pack().experts;
+        for (int il = 0; il < g_.n_layers; ++il) {
+            const ExpertLayer& el = layers[il];
+            if (el.has_per_expert()) continue;
+            int j = 0;
+            while (j < il && (layers[j].has_per_expert() || layers[j].gu_type != el.gu_type ||
+                              layers[j].d_type != el.d_type || g_.clamp_exp[j] != g_.clamp_exp[il]))
+                ++j;
+            c.share_base[il] = j < il ? c.share_base[j] : c.share_g.size();
+            if (j == il) c.share_g.resize(c.share_g.size() + kMaxK + 1, nullptr);
+        }
         if ((c.has_gguf && !c.alloc(&c.ex_xq, st.xq)) || (c.has_exl3 && !c.alloc(&c.ex_xf32, st.xf32)) || !c.alloc(&c.ex_scr, st.scr) ||
             !c.alloc((void**) &c.ex_rows, st.rows) || !c.alloc(&c.ex_plan, st.plan) || !c.alloc(&c.ex_plan2, st.plan))
             return oom(err);

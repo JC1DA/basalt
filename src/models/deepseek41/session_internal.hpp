@@ -285,9 +285,9 @@ private:
     bool enqueue_head(int il, int64_t pos, int32_t token, void* st, bool with_prev_tail, int T = 1);
     bool enqueue_tail(int il, int64_t pos, void* st, int T = 1);
 
-    // Captures `body` once into a graph and launches it; later calls launch the instance.
+    // Startup records the same graphs as decode without executing their stateful kernels.
     template <class F>
-    bool run_graph(cudaGraphExec_t& exec, F&& body) {
+    bool run_graph(cudaGraphExec_t& exec, bool capture_only, F&& body) {
         if (!exec) {
             if (cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed) != cudaSuccess)
                 return fail("cannot begin a graph capture");
@@ -302,14 +302,16 @@ private:
             cudaGraphDestroy(g);
             if (ci != cudaSuccess) return fail(std::string("graph instantiate: ") + cudaGetErrorString(ci));
         }
-        DS_CUDA(core::window_sync::timed_graph_launch(exec, stream_));
+        if (!capture_only) DS_CUDA(core::window_sync::timed_graph_launch(exec, stream_));
         return true;
     }
 
     int graph_row(int T) const { return T - 1; }
-    bool run_head(int il, int64_t pos, int32_t token, bool with_prev_tail, int T = 1);
-    bool run_tail(int il, int64_t pos, int T = 1) {
-        return run_graph(tail_g_[(size_t) graph_row(T) * g_.n_layers + il], [&]() { return enqueue_tail(il, pos, stream_, T); });
+    bool warm_graphs(int width);
+    bool run_head(int il, int64_t pos, int32_t token, bool with_prev_tail, int T, bool capture_only = false);
+    bool run_tail(int il, int64_t pos, int T, bool capture_only = false) {
+        return run_graph(tail_g_[(size_t) graph_row(T) * g_.n_layers + il], capture_only,
+                         [&]() { return enqueue_tail(il, pos, stream_, T); });
     }
     bool step_prompt_tokens(const int32_t* tokens, int n, int64_t pos, const std::function<void(int)>& progress,
                             const std::function<bool()>& stop, std::string& err);

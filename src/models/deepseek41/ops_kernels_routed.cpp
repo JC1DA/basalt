@@ -510,7 +510,7 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
                                                    dp->tok, nhits, nhits, act_buf, ex_scr_, ex_rows_, stream);
         };
         if (shared_out && nhits) {
-            cudaGraphExec_t& exec = sc_->share_g[(size_t) il * (kMaxK + 1) + (size_t) nhits];
+            cudaGraphExec_t& exec = sc_->share_g[sc_->share_base[il] + (size_t) nhits];
             if (!exec) {
                 cudaGraph_t g = nullptr;
                 if (cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed) != cudaSuccess) {

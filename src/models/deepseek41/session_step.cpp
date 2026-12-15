@@ -192,10 +192,32 @@ bool Session::enqueue_tail(int il, int64_t pos, void* st, int T) {
     return true;
 }
 
-bool Session::run_head(int il, int64_t pos, int32_t token, bool with_prev_tail, int T) {
+bool Session::run_head(int il, int64_t pos, int32_t token, bool with_prev_tail, int T, bool capture_only) {
     const size_t lossy = lossy_ ? (size_t) g_.n_layers * 2 * kMaxWindow : 0;
     return run_graph(head_g_[lossy + (((size_t) graph_row(T) * g_.n_layers) + il) * 2 + (with_prev_tail ? 1 : 0)],
-                     [&]() { return enqueue_head(il, pos, token, stream_, with_prev_tail, T); });
+                     capture_only, [&]() { return enqueue_head(il, pos, token, stream_, with_prev_tail, T); });
+}
+
+bool Session::warm_graphs(int width) {
+    LossyWindow lossy(*this);
+    fused_ = true;
+    for (int T = 1; T <= width; ++T) {
+        // A single position for token attention, then enough positions for every window. Finish
+        // the upload before reusing its host buffer. No compressor rows were produced to commit.
+        if (T <= 2) {
+            if (!ops_->stage_token(0, T == 1 ? 1 : width, stream_, err_)) return false;
+            DS_CUDA(cudaStreamSynchronize(stream_));
+            ops_->turn_restored();
+        }
+        for (int il = 0; il < g_.n_layers; ++il) {
+            const bool separate = il > 0 && engram_at(il) && !engram_ahead(il);
+            if (separate && !run_tail(il - 1, 0, T, true)) return false;
+            if (!run_head(il, 0, 0, il > 0 && !separate, T, true)) return false;
+        }
+        if (!run_tail(g_.n_layers - 1, 0, T, true)) return false;
+    }
+    ops_->trim_positions();
+    return true;
 }
 
 // Feeds a short prompt or tail through decode windows without lending the VRAM expert tier.

@@ -129,7 +129,9 @@ ctest --test-dir build-sm80 -R '^ds41_' --output-on-failure
 
 The first GPU runs the layers. A second sm_80 card can run experts with `--gpu 0,1 --gpu-mode peer`.
 Use `--ple-io ram` to keep the Engram table in host memory. Leave room for CUDA graphs with
-`--vram-reserve-mib 2048`. Check the host and card allocations with `--gpu-plan`.
+`--vram-reserve-mib 2048`. With one serving slot and DSpark enabled, the single-card and peer modes
+prepare the decode graphs for each speculative window width before reporting ready.
+Check the host and card allocations with `--gpu-plan`.
 The build omits block-scaled MXFP8 prompt products. The general release build still targets Blackwell.
 
 ## Tests

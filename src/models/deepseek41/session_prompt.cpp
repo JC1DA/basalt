@@ -100,6 +100,12 @@ model::Result Session::prepare() {
     std::string e;
     for (int c = 0; c < nc_; ++c)
         if (op_[(size_t) c] && !op_[(size_t) c]->expert_tier(e) && !e.empty()) return {model::Status::Error, e};
+    if constexpr (BASALT_CUDA_CC == 80) {
+        // Only the serving session after load. A pool of slots would pay for every width per slot.
+        if (!m_.planning() && m_.sessions() == 1 && !split_ && drafter_ && dump_dir_.empty() && ops_->graph_capable() &&
+            !warm_graphs((int) std::min<int64_t>(max_window(), m_.context())))
+            return {model::Status::Error, err_};
+    }
     return {};
 }
 
