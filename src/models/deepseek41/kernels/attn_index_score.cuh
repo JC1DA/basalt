@@ -24,6 +24,7 @@
 #pragma once
 
 #include "attn_index_common.cuh"
+#include "basalt/kernels/mxfp4_scale.hpp"
 
 #include "basalt/models/deepseek41/attn_index.hpp"
 
@@ -151,6 +152,7 @@ __device__ __forceinline__ void cp_wait() {
 // sfa / sfb carry the step's two UE8M0 scale bytes in bits [15:0].
 __device__ __forceinline__ void mma16864_mxfp4(float c[4], const uint32_t a[4], uint32_t b0, uint32_t b1,
                                                uint32_t sfa, uint32_t sfb) {
+#if BASALT_CUDA_CC >= 120
     constexpr uint16_t kId = 0;
     asm volatile(
         "mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::2X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue8m0 "
@@ -158,10 +160,33 @@ __device__ __forceinline__ void mma16864_mxfp4(float c[4], const uint32_t a[4], 
         : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1),
           "r"(sfa), "h"(kId), "h"(kId), "r"(sfb), "h"(kId), "h"(kId));
+#else
+    // Each group of 32 shares a scale. Permute K identically on both sides so a lane's
+    // eight nibbles supply its two int8 fragments. Output lanes own two rows and two columns.
+    using basalt::kernels::e2m1x4_s8;
+    const int lane = threadIdx.x & 31;
+    const uint32_t sa[] = {__shfl_sync(0xffffffffu, sfa, lane & ~3), __shfl_sync(0xffffffffu, sfa, (lane & ~3) + 1)};
+    const uint32_t sb[] = {__shfl_sync(0xffffffffu, sfb, (lane & 3) * 8), __shfl_sync(0xffffffffu, sfb, (lane & 3) * 8 + 4)};
+#pragma unroll
+    for (int k = 0; k < 2; ++k) {
+        const uint32_t x = a[2 * k], y = a[2 * k + 1], z = k ? b1 : b0;
+        int d[4];
+        asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};"
+            : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
+            : "r"(e2m1x4_s8(x)), "r"(e2m1x4_s8(y)), "r"(e2m1x4_s8(x >> 16)), "r"(e2m1x4_s8(y >> 16)),
+              "r"(e2m1x4_s8(z)), "r"(e2m1x4_s8(z >> 16)), "r"(0));
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float scale = mxfp4_scale(sa[i / 2] >> (8 * k)) * mxfp4_scale(sb[i % 2] >> (8 * k));
+            c[i] += d[i] * scale;
+        }
+    }
+#endif
 }
 
 // Pack 8 scaled floats into 8 consecutive E2M1 nibbles (even index in the low nibble, matching cache_rows.cuh).
 __device__ __forceinline__ uint32_t pack_e2m1x8(float4 f0, float4 f1, float inv_s) {
+#if BASALT_CUDA_CC >= 120
     uint32_t out;
     asm("{\n"
         ".reg .b8 b0, b1, b2, b3;\n"
@@ -175,6 +200,13 @@ __device__ __forceinline__ uint32_t pack_e2m1x8(float4 f0, float4 f1, float inv_
         : "f"(f0.x * inv_s), "f"(f0.y * inv_s), "f"(f0.z * inv_s), "f"(f0.w * inv_s),
           "f"(f1.x * inv_s), "f"(f1.y * inv_s), "f"(f1.z * inv_s), "f"(f1.w * inv_s));
     return out;
+#else
+    const float v[] = {f0.x, f0.y, f0.z, f0.w, f1.x, f1.y, f1.z, f1.w};
+    uint32_t out = 0;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) out |= rows::e2m1_code(v[i] * inv_s) << (4 * i);
+    return out;
+#endif
 }
 
 // Pack one 32-dim group of a pre-rounded query head across the 4 consecutive lanes `tig = 0..3` of `group = lane >> 2`.

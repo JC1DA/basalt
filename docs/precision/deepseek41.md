@@ -41,6 +41,10 @@ rounded value exactly, so the caches hold what fp16 copies of the rounded values
 Logits equal a build that keeps those rounded values in fp16 caches, bit for bit (greedy, pinned placement, two cards and one,
 200 tokens of prose and of structured output, a 16,384-token prompt). `--kv fp16` keeps the values unrounded.
 
+The sm_80 build evaluates packed indexer scores with signed int8 tensor cores. Each E2M1 code becomes twice its value,
+an exact integer. Each 32-element dot product accumulates in int32 before the two half-scales are applied in fp32.
+The cache bytes and the per-row projection order are unchanged.
+
 ## Experts and placement
 
 - **Tiers round differently.** A GPU expert and the same expert on the CPU differ by about 1% of a layer's routed output (q8_1 and Q8_K

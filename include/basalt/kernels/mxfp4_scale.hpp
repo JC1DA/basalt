@@ -11,3 +11,14 @@ __device__ __forceinline__ float mxfp4_scale(uint8_t e) {
     const uint32_t bits = e < 2 ? (uint32_t) 0x00200000 << e : (uint32_t) (e - 1) << 23;
     return __uint_as_float(bits);
 }
+
+namespace basalt::kernels {
+
+/// Four consecutive E2M1 nibbles as signed bytes, doubled so all values are exact.
+__device__ __forceinline__ uint32_t e2m1x4_s8(uint32_t sel) {
+    const uint32_t lo = __byte_perm(0x03020100u, 0x0c080604u, sel);
+    const uint32_t hi = __byte_perm(0xfdfeff00u, 0xf4f8fafcu, sel);
+    return __byte_perm(lo, hi, 0x3210u | ((sel & 0x8888u) >> 1));
+}
+
+}  // namespace basalt::kernels

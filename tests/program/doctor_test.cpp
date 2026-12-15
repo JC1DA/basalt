@@ -43,6 +43,8 @@ int main() {
         check(f.problem && has(f.text, "compute capability 12.0") && has(f.text, "found GPU 1 RTX 4090 (8.9)"),
               "an Ada card alone: a problem naming what was found");
     }
+    check(!check_gpus({DoctorCard{0, "A100", 8, 0}}, true, 80).problem, "an 8.0 build takes the A100");
+    check(has(check_gpus({b5090}, true, 80).text, "compute capability 8.0"), "an 8.0 build names its required capability");
     check(check_gpus({b5090}, true, 121).problem, "a 12.1 build refuses a 12.0 card");
     check(!check_gpus({spark}, true, 121).problem, "a 12.1 build takes the GB10");
     {

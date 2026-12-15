@@ -271,10 +271,9 @@ void test_indexer(Verdict& v) {
         }
         const Err eb = compare(batch_s, ref_s), ed = compare(dec_s, ref_s), ebd = compare(dec_s, batch_s);
         const float big = *std::max_element(batch_s.begin(), batch_s.end());
-        std::printf("  scores (max %.3g): batch vs double rms_rel %.2e (max abs %.2e), decode vs double %.2e (max abs "
-                    "%.2e); batch vs decode max abs %.2e", big, eb.rms_rel, eb.max_abs, ed.rms_rel, ed.max_abs,
-                    ebd.max_abs);
-        std::printf("\n");
+        std::printf("  scores (max %.3g): batch vs double rms_rel %.2e max abs %.2e max rel %.2e, "
+                    "decode vs double rms_rel %.2e max abs %.2e max rel %.2e, batch vs decode max abs %.2e\n",
+                    big, eb.rms_rel, eb.max_abs, eb.max_rel, ed.rms_rel, ed.max_abs, ed.max_rel, ebd.max_abs);
         v.expect(eb.rms_rel < 1e-6 && ed.rms_rel < 1e-6, "indexer scores vs the double reference");
         // the two paths' queries come from different GEMM shapes, so their last bits differ in either format; what is
         // asserted is that the tensor-core scores are not further from the reference than the kernel they replace

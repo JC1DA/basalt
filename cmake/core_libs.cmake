@@ -112,9 +112,6 @@ add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
                         src/kernels/cuda/dequant_bf16.cu
                         src/kernels/cuda/wait_abort.cu
                         src/kernels/cuda/iq_kernels.cu
-                        src/kernels/cuda/gdn_window.cu
-                        src/kernels/cuda/gdn_commit.cu
-                        src/kernels/cuda/gdn_prompt.cu
                         src/kernels/cuda/dense_ops.cu
                         src/kernels/cuda/moe_ffn.cu
                         src/kernels/cuda/gqa_attn.cu
@@ -126,6 +123,9 @@ add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
                         src/kernels/cuda/row_norm.cu
                         src/kernels/cuda/exl3_kernels.cu
                         src/ngram/ple_reader.cpp)
+if(BASALT_CUDA_CC GREATER_EQUAL 90)
+  target_sources(kernels PRIVATE src/kernels/cuda/gdn_window.cu src/kernels/cuda/gdn_commit.cu src/kernels/cuda/gdn_prompt.cu)
+endif()
 # the dense stack's decode-window experts on tensor cores (the E2M1 codes convert with sm_120a instructions)
 add_library(kernels_tile STATIC src/kernels/cuda/moe_tile.cu src/kernels/cuda/head_topk.cu src/kernels/cuda/q8_mma.cu)
 set_target_properties(kernels_tile PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})

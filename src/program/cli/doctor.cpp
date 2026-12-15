@@ -65,6 +65,9 @@ Finding check_gpus(const std::vector<DoctorCard>& cards, bool known, int build_c
                  (c.name.empty() ? std::string("(unnamed)") : c.name) + " (" +
                  (cc_known ? cc_text(c.cc_major, c.cc_minor) : std::string("compute capability unknown")) + ")";
     }
+    if (build_cc == 80 && !usable)
+        return {true, (cards.empty() ? "no GPU is visible" : "found " + found) +
+                          std::string(": this build needs an NVIDIA GPU of compute capability 8.0, such as an A100")};
     if (cards.empty())
         return {true, "no GPU is visible (CUDA_VISIBLE_DEVICES may hide them): Basalt needs a Blackwell GPU of compute "
                       "capability " + need};

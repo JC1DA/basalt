@@ -350,6 +350,7 @@ __global__ void __launch_bounds__(128) f32_rows_dot_kernel(const float* __restri
         }
 }
 
+#if BASALT_CUDA_CC >= 90
 // The GDN a/b projections of a prompt chunk with the gates fused: a and b are the first and last HV (= 48) rows of w
 // [2 HV][K] (BF16), gate[t][h] = softplus(a + dt[h]) * ssm_a[h], beta[t][h] = sigmoid(b) - the expressions of gdn_gates.
 // The product runs on BF16 tensor cores (m16n8k16): x is split into two BF16 terms (hi + lo, about 17 bits of x; the BF16
@@ -469,6 +470,7 @@ __global__ void __cluster_dims__(1, 1, GP_S) __launch_bounds__(128)
     }
     cluster.sync();   // no block leaves while another still reads its partial sums
 }
+#endif
 
 }  // namespace
 }  // namespace basalt::kernels

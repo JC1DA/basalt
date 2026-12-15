@@ -16,9 +16,7 @@ __device__ __forceinline__ uint32_t nvfp4_frag_s8(const block_nvfp4* b, int iqs,
     const uint32_t q4 = (uint32_t) get_int_b4(b->qs, 2 * iqs + (t & 1));
     const uint32_t nibs = (t & 2) ? ((q4 >> 4) & 0x0F0F0F0Fu) : (q4 & 0x0F0F0F0Fu);
     const uint32_t sel = (nibs & 0x0Fu) | ((nibs >> 4) & 0xF0u) | ((nibs >> 8) & 0xF00u) | ((nibs >> 12) & 0xF000u);
-    const uint32_t lo = __byte_perm(0x03020100u, 0x0c080604u, sel);
-    const uint32_t hi = __byte_perm(0xfdfeff00u, 0xf4f8fafcu, sel);
-    return __byte_perm(lo, hi, 0x3210u | ((sel & 0x8888u) >> 1));
+    return basalt::kernels::e2m1x4_s8(sel);
 }
 
 __device__ __forceinline__ void mma_s8_k16(int (&d)[4], uint32_t a0, uint32_t a1, uint32_t b0) {

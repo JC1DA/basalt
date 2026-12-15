@@ -115,6 +115,23 @@ An unknown id or an empty value stops the configure and names the valid ids. A p
 -DBASALT_MODELS="qwen4exp;deepseek41;qwen35" to load it`. The value is kept in the build folder's cache: to change it, pass the option again (`-DBASALT_MODELS=all` goes back to every
 model).
 
+## Local A100 build for DeepSeek-V4.1-Flash
+
+This branch supports an explicit sm_80 build for the AD-Q2_K pack. Use a separate build directory.
+The executables in `bin/` are shared between builds.
+
+```sh
+cmake -S . -B build-sm80 -G Ninja -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_CUDA_ARCHITECTURES=80-real -DBASALT_MODELS=deepseek41 -DBUILD_TESTING=ON
+cmake --build build-sm80 -j 32
+ctest --test-dir build-sm80 -R '^ds41_' --output-on-failure
+```
+
+The first GPU runs the layers. A second sm_80 card can run experts with `--gpu 0,1 --gpu-mode peer`.
+Use `--ple-io ram` to keep the Engram table in host memory. Leave room for CUDA graphs with
+`--vram-reserve-mib 2048`. Check the host and card allocations with `--gpu-plan`.
+The build omits block-scaled MXFP8 prompt products. The general release build still targets Blackwell.
+
 ## Tests
 
 Configure with `-DBUILD_TESTING=ON`, build, and run `ctest --test-dir build`.

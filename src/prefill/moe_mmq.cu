@@ -26,6 +26,7 @@ int64_t pad512(int64_t n) { return (n + 511) / 512 * 512; }
 // MXFP8 (block_mxfp8: 4 UE8M0 scales, then 128 E4M3 codes) runs on prefill/moe_mxfp8.hpp's block-scaled FP8 tensor-core
 // GEMM with MXFP8 activation planes in the q8 buffer (act_bytes <= q8_bytes for the same rows and columns).
 constexpr int kMxfp8 = 46;
+constexpr bool kHasMxfp8 = BASALT_CUDA_CC >= 120;
 
 // `t` (optional): 16 more bytes (an NVFP4 expert's scale tail) to t_dst
 __global__ void copy16_kernel(const uint4* __restrict__ a, int64_t na, const uint4* __restrict__ b, int64_t nb,
@@ -195,7 +196,7 @@ void with_type(ggml_type t, F&& f) {
 bool built() { return true; }
 
 bool supported(int t) {
-    if (t == kMxfp8) return true;
+    if (t == kMxfp8) return kHasMxfp8;
     switch ((ggml_type) t) {
         case GGML_TYPE_Q2_0:
         case GGML_TYPE_IQ1_S: case GGML_TYPE_IQ1_M:
@@ -275,7 +276,7 @@ int64_t q8_blocks(int64_t cols) { return pad512(cols) / (4 * QK8_1); }
 
 void quantize(const float* x, const int32_t* ids, void* xq, int t, int64_t cols, int64_t ld, int64_t rows, void* stream) {
     if (rows <= 0) return;
-    if (t == kMxfp8) return mxfp8::quantize_rows(x, ids, rows, cols, ld, xq, stream);
+    if (kHasMxfp8 && t == kMxfp8) return mxfp8::quantize_rows(x, ids, rows, cols, ld, xq, stream);
     quantize_mmq_q8_1_cuda(x, ids, xq, (ggml_type) t, cols, ld, rows * ld, rows * ld, pad512(cols), rows, 1, 1,
                            (cudaStream_t) stream);
     ck(cudaGetLastError(), "quantize");
@@ -285,7 +286,7 @@ Context::Context() {
     int dev = 0;
     cudaGetDevice(&dev);
     ctx_ = new ggml_backend_cuda_context(dev);
-    ck(cudaMalloc(&blk_off_, (size_t) (kMxfp8Experts + 1) * sizeof(int32_t)), "MXFP8 block plan");
+    if (kHasMxfp8) ck(cudaMalloc(&blk_off_, (size_t) (kMxfp8Experts + 1) * sizeof(int32_t)), "MXFP8 block plan");
 }
 Context::~Context() {
     cudaFree(blk_off_);
@@ -294,7 +295,7 @@ Context::~Context() {
 
 void Context::run(const Product& p, void* stream) {
     if (p.n <= 0 || p.max_rows <= 0) return;
-    if (p.type == kMxfp8) {
+    if (kHasMxfp8 && p.type == kMxfp8) {
         if (p.n > kMxfp8Experts) {
             basalt::log::error("basalt", "prefill mmq: %d MXFP8 matrices in one product", p.n);
             std::exit(1);
@@ -336,7 +337,7 @@ void Context::run(const Product& p, void* stream) {
 void swiglu_clamped_quantize(const float* gate, const float* up, void* xq, int d_type, int64_t rows, int64_t n_ff,
                              float limit, void* stream, const ClampedTails* tails, bool exact_exp) {
     if (rows <= 0) return;
-    if (d_type == kMxfp8) {
+    if (kHasMxfp8 && d_type == kMxfp8) {
         if (tails || exact_exp || !(limit > 0.0f)) {
             basalt::log::error("basalt", "prefill mmq: an MXFP8 down product takes the plain clamped SwiGLU");
             std::exit(1);

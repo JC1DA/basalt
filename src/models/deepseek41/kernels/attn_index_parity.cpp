@@ -333,7 +333,8 @@ void test_compress(Verdict& v) {
         const Err e = compare(g, rows), ek = compare(gk, iks);
         const double fl = flips(g, rows), flk = flips(gk, iks);
         std::printf("compress ratio %d: %zu rows, latent rms_rel %.2e (FP4 roundings on the other side %.4f), index key "
-                    "rms_rel %.2e (%.4f)\n", ratio, row_ids.size(), e.rms_rel, fl, ek.rms_rel, flk);
+                    "rms_rel %.2e (%.4f) max abs %.2e max rel %.2e\n", ratio, row_ids.size(), e.rms_rel, fl,
+                    ek.rms_rel, flk, ek.max_abs, ek.max_rel);
         v.expect(packed() ? e.rms_rel < 3e-2 && fl < 0.01 : e.rms_rel < 2e-3, "compress latents vs (rounded) reference");
         v.expect(packed() ? ek.rms_rel < 3e-2 && flk < 0.01 : ek.rms_rel < 3e-3, "compress index keys vs (rounded) reference");
     }
